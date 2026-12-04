@@ -291,9 +291,6 @@ impl AuthService {
         let Some(mut doc) = doc.take() else {
             return Ok(()); // Do not disclose whether an account exists.
         };
-        if reset_used_within_24h(&doc, now) {
-            return Err(AppError::Conflict("Password can be reset only once every 24 hours.".into()));
-        }
         resend_guard(&mut doc, "reset", now)?;
         let otp = generate_otp();
         let otp_hash = hash_password(&otp)?;
@@ -301,7 +298,7 @@ impl AuthService {
         self.db.users.update_one(
             doc! { "email": &input.email },
             doc! { "$set": {
-                "reset_otp_hash": otp_hash,
+                "reset_otp_hash": &otp_hash,
                 "reset_otp_expires": expires,
                 "reset_otp_attempts": 0,
                 "reset_last_sent": now,
@@ -310,9 +307,15 @@ impl AuthService {
             None,
         ).await.map_err(|e| AppError::Internal(e.to_string()))?;
         let name = doc.get_str("name").unwrap_or("XPECTO user").to_string();
-        mailer_service::send_otp_email(&input.email, &name, &otp, "password-reset")
-            .await
-            .map_err(|e| AppError::Internal(format!("Could not send password reset email: {}", e)))?;
+        if let Err(error) = mailer_service::send_otp_email(&input.email, &name, &otp, "password-reset").await {
+            self.db.users.update_one(
+                doc! { "email": &input.email, "reset_otp_hash": &otp_hash },
+                doc! { "$unset": { "reset_last_sent": "", "reset_otp_hash": "", "reset_otp_expires": "", "reset_otp_attempts": "" } },
+                None,
+            ).await.map_err(|e| AppError::Internal(e.to_string()))?;
+            tracing::warn!("Password reset delivery failed: {}", error);
+            return Err(AppError::Internal("Could not send the reset email. Please try again.".into()));
+        }
         Ok(())
     }
 
@@ -324,9 +327,6 @@ impl AuthService {
         let doc = self.db.users.find_one(doc! { "email": &input.email }, None).await
             .map_err(|e| AppError::Internal(e.to_string()))?
             .ok_or_else(|| AppError::NotFound("Account not found.".into()))?;
-        if reset_used_within_24h(&doc, now) {
-            return Err(AppError::Conflict("Password can be reset only once every 24 hours.".into()));
-        }
         if let Err(error) = verify_otp_guard(&doc, "reset", &input.otp, now) {
             if error.message() == "Invalid OTP." {
                 let _ = self.db.users.update_one(
@@ -383,12 +383,6 @@ impl AuthService {
     pub fn default_admin_email() -> &'static str {
         DEFAULT_ADMIN_EMAIL
     }
-}
-
-fn reset_used_within_24h(doc: &mongodb::bson::Document, now: mongodb::bson::DateTime) -> bool {
-    doc.get_datetime("reset_last_used")
-        .map(|last| now.timestamp_millis() - last.timestamp_millis() < 24 * 60 * 60 * 1000)
-        .unwrap_or(false)
 }
 
 fn generate_otp() -> String {

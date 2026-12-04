@@ -89,7 +89,7 @@ pub async fn signup_limiter(req: Request, next: Next) -> Response {
 }
 
 pub async fn forgot_password_limiter(req: Request, next: Next) -> Response {
-    let limiter = FORGOT_LIMITER.get_or_init(|| RateLimiter::new(3, Duration::from_secs(60 * 60)));
+    let limiter = FORGOT_LIMITER.get_or_init(|| RateLimiter::new(10, Duration::from_secs(60)));
     limiter.clone().middleware(req, next).await
 }
 

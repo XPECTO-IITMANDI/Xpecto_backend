@@ -19,6 +19,7 @@ pub fn routes(state: AppState) -> Router {
                     "/admin/campus-ambassadors/{id}",
                     patch(ambassador_handler::decide_ambassador),
                 )
+                .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::middleware::auth::require_admin))
                 .with_state(state),
         )
 }

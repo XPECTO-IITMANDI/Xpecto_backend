@@ -19,6 +19,8 @@ pub struct Event {
     pub start_time: Option<DateTime>,
     #[serde(default, alias = "end_time", deserialize_with = "deserialize_dt")]
     pub end_time: Option<DateTime>,
+    #[serde(default)]
+    pub registration_url: String,
     pub venue: String,
     #[serde(alias = "prize_pool")]
     pub prize_pool: i64,
@@ -72,6 +74,7 @@ pub struct Contact {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventInput {
+    pub registration_url: Option<String>,
     pub slug: Option<String>,
     pub name: String,
     pub category: String,

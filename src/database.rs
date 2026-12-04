@@ -14,6 +14,8 @@ pub struct AppDatabase {
     pub workshops: Collection<Document>,
     pub team_members: Collection<Document>,
     pub sponsors: Collection<Document>,
+    pub gallery: Collection<Document>,
+    pub merchandise: Collection<Document>,
     pub mess_options: Collection<Document>,
     pub fest_info: Collection<Document>,
     pub payment_info: Collection<Document>,
@@ -25,6 +27,7 @@ pub struct AppDatabase {
     pub accommodation_registrations: Collection<Document>,
     pub transactions: Collection<Document>, // global transaction-ID guard
     pub user_qrs: Collection<Document>,
+    pub page_sections: Collection<Document>,
     pub notices: Collection<Document>,
 }
 
@@ -37,6 +40,8 @@ impl Clone for AppDatabase {
             workshops: self.workshops.clone(),
             team_members: self.team_members.clone(),
             sponsors: self.sponsors.clone(),
+            gallery: self.gallery.clone(),
+            merchandise: self.merchandise.clone(),
             mess_options: self.mess_options.clone(),
             fest_info: self.fest_info.clone(),
             payment_info: self.payment_info.clone(),
@@ -48,6 +53,7 @@ impl Clone for AppDatabase {
             accommodation_registrations: self.accommodation_registrations.clone(),
             transactions: self.transactions.clone(),
             user_qrs: self.user_qrs.clone(),
+            page_sections: self.page_sections.clone(),
             notices: self.notices.clone(),
         }
     }
@@ -68,6 +74,8 @@ impl AppDatabase {
             workshops: db.collection("workshops"),
             team_members: db.collection("team_members"),
             sponsors: db.collection("sponsors"),
+            gallery: db.collection("gallery"),
+            merchandise: db.collection("merchandise"),
             mess_options: db.collection("mess_options"),
             fest_info: db.collection("fest_info"),
             payment_info: db.collection("payment_info"),
@@ -79,6 +87,7 @@ impl AppDatabase {
             accommodation_registrations: db.collection("accommodation_registrations"),
             transactions: db.collection("transactions"),
             user_qrs: db.collection("user_qrs"),
+            page_sections: db.collection("page_sections"),
             notices: db.collection("notices"),
         };
         db.ensure_indexes().await?;
@@ -258,8 +267,6 @@ impl AppDatabase {
             &self.team_members,
             &self.sponsors,
             &self.fest_info,
-            &self.mess_options,
-            &self.payment_info,
             &self.admins,
             &self.ambassadors,
             &self.registrations,
@@ -274,16 +281,6 @@ impl AppDatabase {
             ("endDate", "end_date"),
             ("startTime", "start_time"),
             ("endTime", "end_time"),
-            ("imageUrl", "image_url"),
-            ("photoUrl", "photo_url"),
-            ("logoUrl", "logo_url"),
-            ("heroImageUrl", "hero_image_url"),
-            ("qrImageUrl", "qr_image_url"),
-            ("screenshotUrl", "screenshot_url"),
-            ("confirmationQrUrl", "confirmation_qr_url"),
-            ("websiteUrl", "website_url"),
-            ("socialLink", "social_link"),
-            ("linkedinUrl", "linkedin_url"),
         ];
 
         for collection in collections {

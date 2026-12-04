@@ -232,6 +232,46 @@ pub async fn admin_sponsor_delete(
     Ok(Json(json!({ "ok": true })))
 }
 
+// --- gallery ---
+
+pub async fn admin_photo_create(
+    State(state): State<AppState>,
+    Extension(_current_user): Extension<CurrentUser>,
+    axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+) -> Result<impl IntoResponse, crate::errors::AppError> {
+    require(&_current_user)?;
+    let svc = PublicService::new(state.db.clone());
+    let input: crate::models::gallery::PhotoInput = serde_json::from_value(body)
+        .map_err(|e| crate::errors::AppError::Validation(e.to_string()))?;
+    svc.create_photo(input).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn admin_photo_update(
+    State(state): State<AppState>,
+    Extension(_current_user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+) -> Result<impl IntoResponse, crate::errors::AppError> {
+    require(&_current_user)?;
+    let svc = PublicService::new(state.db.clone());
+    let input: crate::models::gallery::PhotoInput = serde_json::from_value(body)
+        .map_err(|e| crate::errors::AppError::Validation(e.to_string()))?;
+    svc.update_photo(&id, input).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn admin_photo_delete(
+    State(state): State<AppState>,
+    Extension(_current_user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, crate::errors::AppError> {
+    require(&_current_user)?;
+    let svc = PublicService::new(state.db.clone());
+    svc.delete_photo(&id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 // --- mess options ---
 
 pub async fn admin_mess_option_create(
@@ -283,6 +323,15 @@ pub async fn admin_registrations(
     let svc = RegistrationService::new(state.db.clone());
     let regs = svc.list_registrations(&query).await?;
     Ok(Json(json!({ "registrations": regs })))
+}
+
+pub async fn admin_mess_registrations(
+    state: State<AppState>,
+    user: Extension<CurrentUser>,
+    Query(mut query): Query<RegistrationQuery>,
+) -> Result<impl IntoResponse, crate::errors::AppError> {
+    query.kind = Some("mess".into());
+    admin_registrations(state, user, Query(query)).await
 }
 
 pub async fn admin_create_registrations (

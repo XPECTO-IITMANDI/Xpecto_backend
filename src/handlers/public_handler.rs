@@ -47,6 +47,14 @@ pub async fn get_sponsors(
     Ok(Json(serde_json::to_value(&sponsors).map_err(|e| crate::errors::AppError::Internal(e.to_string()))?))
 }
 
+pub async fn get_gallery(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, crate::errors::AppError> {
+    let svc = PublicService::new(state.db.clone());
+    let gallery = svc.get_gallery().await?;
+    Ok(Json(serde_json::to_value(&gallery).map_err(|e| crate::errors::AppError::Internal(e.to_string()))?))
+}
+
 pub async fn get_mess_options(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, crate::errors::AppError> {

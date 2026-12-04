@@ -131,13 +131,13 @@ impl RegistrationService {
         };
 
         match self.db.reg_coll(kind).insert_one(doc, None).await {
-            Ok(_) => {
+            Ok(insert) => {
                 info!(
                     "registration created: user={} kind={} target={} txn={}",
                     user_id, kind, target_id, transaction_id
                 );
                 Ok(Registration {
-                    id: None,
+                    id: insert.inserted_id.as_object_id(),
                     kind: kind.to_string(),
                     user_id: *user_id,
                     target_id: Some(*target_id),
@@ -244,7 +244,7 @@ impl RegistrationService {
     pub async fn create_mess_registration(
         &self,
         user_id: &ObjectId,
-        mess_option: &ObjectId,
+        mess_option: &str,
         mess_name: &str,
         transaction_id: &str,
         screenshot_url: &str,
@@ -254,16 +254,6 @@ impl RegistrationService {
         if !payment_method.is_empty() && !matches!(payment_method, "upi" | "neft" | "cheque") {
             return Err(AppError::Validation("Unknown payment method.".into()));
         }
-        let mo = self
-            .db
-            .mess_options
-            .find_one(doc! { "_id": mess_option }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        if mo.is_none() {
-            return Err(AppError::Validation("Unknown mess option.".into()));
-        }
-
         self.claim_txn(transaction_id.trim()).await?;
 
         let now = now();
@@ -283,18 +273,18 @@ impl RegistrationService {
         };
 
         match self.db.registrations.insert_one(doc, None).await {
-            Ok(_) => {
+            Ok(insert) => {
                 info!(
                     "mess registration created: user={} option={} txn={}",
                     user_id, mess_option, transaction_id
                 );
                 Ok(Registration {
-                    id: None,
+                    id: insert.inserted_id.as_object_id(),
                     kind: "mess".to_string(),
                     user_id: *user_id,
                     target_id: None,
                     target_name: String::new(),
-                    mess_option: Some(*mess_option),
+                    mess_option: Some(mess_option.to_owned()),
                     mess_name: mess_name.to_string(),
                     transaction_id: transaction_id.to_string(),
                     screenshot_url: screenshot_url.to_string(),
@@ -427,13 +417,13 @@ impl RegistrationService {
         };
 
         match self.db.accommodation_registrations.insert_one(doc, None).await {
-            Ok(_) => {
+            Ok(insert) => {
                 info!(
                     "accommodation booking created: user={} days={} txn={}",
                     user_id, visit_days, transaction_id
                 );
                 Ok(Registration {
-                    id: None,
+                    id: insert.inserted_id.as_object_id(),
                     kind: "accommodation".to_string(),
                     user_id: *user_id,
                     target_id: None,
@@ -495,7 +485,9 @@ impl RegistrationService {
         }
         if let Some(mo) = &query.mess_option {
             if let Ok(oid) = oid_from_hex(mo) {
-                filter.insert("mess_option", oid);
+                filter.insert("mess_option", doc! { "$in": [mo, oid] });
+            } else {
+                filter.insert("mess_option", mo);
             }
         }
 
@@ -736,14 +728,7 @@ fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
 }
 
 pub(crate) fn generate_qr_url(id: &str) -> String {
-    let front = std::env::var("CORS_ORIGIN")
-        .unwrap_or_else(|_| "http://localhost:5173".into())
-        .split(',')
-        .next()
-        .unwrap_or("http://localhost:5173")
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
+    let front = std::env::var("CORS_ORIGIN").unwrap_or_else(|_| "http://localhost:5173".into());
     let payload = format!("{}/admin?tab=verify&verify={}", front.trim_end_matches('/'), id);
     generate_qr_png_data_url(&payload).unwrap_or_default()
 }

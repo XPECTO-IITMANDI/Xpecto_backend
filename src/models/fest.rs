@@ -3,6 +3,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{deserialize_dt, serialize_dt, serialize_oid};
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DepartmentContact {
+    pub email: String,
+    pub phones: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FestInfo {
@@ -33,6 +40,20 @@ pub struct FestInfo {
     pub contact_email: String,
     #[serde(alias = "contact_phone")]
     pub contact_phone: String,
+    pub sponsorship: Option<DepartmentContact>,
+    pub publicity: Option<DepartmentContact>,
+    #[serde(default)]
+    pub trailer_url: String,
+    #[serde(default = "original_map_url")]
+    pub map_url: String,
+    #[serde(default = "original_map_embed")]
+    pub map_embed_url: String,
+    #[serde(default)]
+    pub accommodation_form_url: String,
+    #[serde(default)]
+    pub instagram_links: Vec<String>,
+    #[serde(default)]
+    pub additional_phones: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,4 +68,17 @@ pub struct FestInfoInput {
     pub hero_image_url: Option<String>,
     pub contact_email: String,
     pub contact_phone: String,
+    pub sponsorship: Option<DepartmentContact>,
+    pub publicity: Option<DepartmentContact>,
+    pub accommodation_form_url: Option<String>,
+    pub trailer_url: Option<String>,
+    pub map_url: Option<String>,
+    pub map_embed_url: Option<String>,
+    pub instagram_links: Option<Vec<String>>,
+    pub additional_phones: Option<Vec<String>>,
+}
+
+fn original_map_url() -> String { "https://iitmandi.app/world".into() }
+fn original_map_embed() -> String {
+    "https://www.openstreetmap.org/export/embed.html?bbox=76.974%2C31.769%2C77.002%2C31.786&layer=mapnik".into()
 }

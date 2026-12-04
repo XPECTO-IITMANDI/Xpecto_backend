@@ -9,6 +9,12 @@ pub struct Seed;
 
 impl Seed {
     pub async fn run_if_empty(db: &AppDatabase, seed_dir: &std::path::Path) -> anyhow::Result<()> {
+        let database = db.client.database(db.fest_info.namespace().db.as_str());
+        let migrations = database.collection::<mongodb::bson::Document>("migrations");
+        let marker = doc! { "_id": "initial-festival-content" };
+        if migrations.find_one(marker.clone(), None).await?.is_some() {
+            return Ok(());
+        }
         let count = db.fest_info.count_documents(doc! {}, None).await?;
         if count == 0 {
             Self::seed_fest(db, seed_dir.join("fest.json")).await?;
@@ -42,6 +48,7 @@ impl Seed {
             info!("seeded default admin email");
         }
 
+        migrations.update_one(marker, doc! { "$set": { "completed_at": DateTime::now() } }, mongodb::options::UpdateOptions::builder().upsert(true).build()).await?;
         info!("Seed complete");
         Ok(())
     }

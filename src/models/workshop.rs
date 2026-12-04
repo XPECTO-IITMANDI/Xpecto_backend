@@ -17,6 +17,8 @@ pub struct Workshop {
     pub start_time: Option<DateTime>,
     #[serde(default, alias = "end_time", deserialize_with = "deserialize_dt")]
     pub end_time: Option<DateTime>,
+    #[serde(default)]
+    pub registration_url: String,
     pub venue: String,
     pub fee: i64,
     #[serde(alias = "seats_total")]
@@ -42,6 +44,7 @@ pub struct Workshop {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopInput {
+    pub registration_url: Option<String>,
     pub title: String,
     pub description: String,
     pub image_url: Option<String>,

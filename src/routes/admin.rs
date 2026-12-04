@@ -9,6 +9,9 @@ use crate::middleware::AppState;
 
 pub fn routes(state: AppState) -> Router {
     Router::new()
+        .route("/admin/page-sections", post(crate::handlers::page_sections::create))
+        .route("/admin/page-sections/{id}", put(crate::handlers::page_sections::update).delete(crate::handlers::page_sections::remove))
+        .route("/admin/merchandise/{slot}", put(crate::handlers::merchandise::save).delete(crate::handlers::merchandise::remove))
         // Axum's default multipart body limit is 2 MiB; uploads themselves are
         // validated to 5 MiB by UploadService.
         .route(
@@ -43,6 +46,11 @@ pub fn routes(state: AppState) -> Router {
             "/admin/sponsors/{id}",
             put(admin_handler::admin_sponsor_update).delete(admin_handler::admin_sponsor_delete),
         )
+        .route("/admin/gallery", post(admin_handler::admin_photo_create))
+        .route(
+            "/admin/gallery/{id}",
+            put(admin_handler::admin_photo_update).delete(admin_handler::admin_photo_delete),
+        )
         .route("/admin/mess-options", post(admin_handler::admin_mess_option_create))
         .route(
             "/admin/mess-options/{id}",
@@ -58,7 +66,7 @@ pub fn routes(state: AppState) -> Router {
             "/admin/registrations/{id}/verify",
             get(admin_handler::admin_verify_registration),
         )
-        .route("/admin/mess/registrations", get(admin_handler::admin_registrations))
+        .route("/admin/mess/registrations", get(admin_handler::admin_mess_registrations))
         .route(
             "/admin/mess/registrations/{id}/{action}",
             post(admin_handler::admin_decide_registration),

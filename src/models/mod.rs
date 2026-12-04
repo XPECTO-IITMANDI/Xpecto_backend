@@ -9,6 +9,7 @@ pub mod mess;
 pub mod payment;
 pub mod registration;
 pub mod sponsor;
+pub mod gallery;
 pub mod team;
 pub mod user;
 pub mod workshop;

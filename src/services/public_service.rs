@@ -11,6 +11,7 @@ use crate::models::{
     fest::{FestInfo, FestInfoInput},
     mess::{MessOption, MessOptionInput},
     payment::PaymentInfo,
+    gallery::Photo,
     sponsor::Sponsor,
     team::TeamMember,
     workshop::{Workshop, WorkshopInput},
@@ -106,6 +107,49 @@ impl PublicService {
         Ok(out)
     }
 
+    pub async fn get_gallery(&self) -> AppResult<Vec<Photo>> {
+        let mut cursor = self
+            .db
+            .gallery
+            .find(doc! {}, mongodb::options::FindOptions::builder().sort(doc! { "_id": -1 }).build())
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut out: Vec<Photo> = Vec::new();
+        while cursor.advance().await.map_err(|e| AppError::Internal(e.to_string()))? {
+            let doc: bson::Document = cursor.deserialize_current().map_err(|e| AppError::Internal(e.to_string()))?;
+            let item: Photo = bson::from_bson(bson::Bson::Document(doc))
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub async fn create_photo(&self, input: crate::models::gallery::PhotoInput) -> AppResult<()> {
+        self.db.gallery.insert_one(input.document()?, None).await.map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn update_photo(&self, id: &str, input: crate::models::gallery::PhotoInput) -> AppResult<()> {
+        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid photo id.".into()))?;
+        let result = self.db.gallery.update_one(doc! {"_id": oid}, doc! {"$set": input.document()?}, None).await.map_err(|e| AppError::Internal(e.to_string()))?;
+        if result.matched_count == 0 { return Err(AppError::NotFound("Photo not found.".into())); }
+        Ok(())
+    }
+
+    pub async fn delete_photo(&self, id: &str) -> AppResult<()> {
+        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid photo id.".into()))?;
+        let res = self
+            .db
+            .gallery
+            .delete_one(doc! { "_id": oid }, None)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if res.deleted_count == 0 {
+            return Err(AppError::NotFound("Photo not found.".into()));
+        }
+        Ok(())
+    }
+
     pub async fn get_sponsors(&self) -> AppResult<Vec<Sponsor>> {
         let mut cursor = self
             .db
@@ -179,6 +223,7 @@ impl PublicService {
             image_url: input.image_url.unwrap_or_default(),
             start_time: parse_iso(input.start_time.as_deref()),
             end_time: parse_iso(input.end_time.as_deref()),
+            registration_url: validated_link(input.registration_url.as_deref().unwrap_or(""))?,
             venue: input.venue,
             prize_pool: input.prize_pool.unwrap_or(0),
             prize_breakdown: input
@@ -200,9 +245,14 @@ impl PublicService {
             &[
                 ("createdAt", "created_at"),
                 ("updatedAt", "updated_at"),
+                ("imageUrl", "image_url"),
+                ("prizePool", "prize_pool"),
+                ("prizeBreakdown", "prize_breakdown"),
+                ("registrationFee", "registration_fee"),
+                ("teamSize", "team_size"),
+                ("registrationOpen", "registration_open"),
                 ("startTime", "start_time"),
                 ("endTime", "end_time"),
-                ("imageUrl", "image_url"),
             ],
         );
         doc.insert("created_at", now);
@@ -234,6 +284,9 @@ impl PublicService {
         }
         if let Some(et) = &input.end_time {
             doc.insert("end_time", parse_iso(Some(et)));
+        }
+        if let Some(link) = input.registration_url {
+            doc.insert("registrationUrl", validated_link(&link)?);
         }
         doc.insert("venue", input.venue);
         doc.insert("prize_pool", input.prize_pool.unwrap_or(0));
@@ -272,7 +325,7 @@ impl PublicService {
 
         self.db
             .events
-            .update_one(doc! { "_id": oid }, doc! { "$set": doc }, None)
+            .update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": { "imageUrl": "", "prizePool": "", "prizeBreakdown": "", "registrationFee": "", "teamSize": "", "registrationOpen": "" } }, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         self.get_event(id).await
@@ -302,6 +355,7 @@ impl PublicService {
             speaker: input.speaker,
             start_time: parse_iso(input.start_time.as_deref()),
             end_time: parse_iso(input.end_time.as_deref()),
+            registration_url: validated_link(input.registration_url.as_deref().unwrap_or(""))?,
             venue: input.venue,
             fee: input.fee.unwrap_or(0),
             seats_total: input.seats_total.unwrap_or(0),
@@ -315,9 +369,11 @@ impl PublicService {
             &[
                 ("createdAt", "created_at"),
                 ("updatedAt", "updated_at"),
+                ("imageUrl", "image_url"),
+                ("seatsLeft", "seats_left"),
+                ("seatsTotal", "seats_total"),
                 ("startTime", "start_time"),
                 ("endTime", "end_time"),
-                ("imageUrl", "image_url"),
             ],
         );
         doc.insert("created_at", now);
@@ -353,6 +409,9 @@ impl PublicService {
         if let Some(et) = &input.end_time {
             doc.insert("end_time", parse_iso(Some(et)));
         }
+        if let Some(link) = input.registration_url {
+            doc.insert("registrationUrl", validated_link(&link)?);
+        }
         doc.insert("venue", input.venue);
         doc.insert("fee", input.fee.unwrap_or(0));
         doc.insert("seats_total", input.seats_total.unwrap_or(0));
@@ -360,11 +419,7 @@ impl PublicService {
         doc.insert("updated_at", now);
         self.db
             .workshops
-            .update_one(
-                doc! { "_id": oid },
-                doc! { "$set": doc, "$unset": { "imageUrl": "" } },
-                None,
-            )
+            .update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": { "imageUrl": "", "seatsLeft": "", "seatsTotal": "" } }, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let doc = self
@@ -411,8 +466,8 @@ impl PublicService {
             &[
                 ("createdAt", "created_at"),
                 ("updatedAt", "updated_at"),
-                ("logoUrl", "logo_url"),
-                ("websiteUrl", "website_url"),
+                ("photoUrl", "photo_url"),
+                ("linkedinUrl", "linkedin_url"),
             ],
         );
         doc.insert("created_at", now);
@@ -448,7 +503,7 @@ impl PublicService {
         doc.insert("updated_at", now);
         self.db
             .team_members
-            .update_one(doc! { "_id": oid }, doc! { "$set": doc }, None)
+            .update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": { "photoUrl": "", "linkedinUrl": "" } }, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let doc = self
@@ -560,7 +615,7 @@ impl PublicService {
 
     pub async fn update_fest(&self, input: FestInfoInput) -> AppResult<FestInfo> {
         let now = crate::database::now();
-        let doc = doc! {
+        let mut doc = doc! {
             "name": &input.name,
             "tagline": &input.tagline,
             "start_date": parse_iso(input.start_date.as_deref()),
@@ -572,6 +627,65 @@ impl PublicService {
             "contact_phone": &input.contact_phone,
             "updated_at": now,
         };
+        for (key, link) in [("mapUrl", input.map_url), ("mapEmbedUrl", input.map_embed_url)] {
+            if let Some(raw) = link {
+                doc.insert(key, validated_link(&raw)?);
+            }
+        }
+        if let Some(raw) = input.trailer_url {
+            let link = validated_link(&raw)?;
+            if !link.is_empty() && !url::Url::parse(&link).is_ok_and(|u| matches!(u.host_str(), Some("youtu.be" | "www.youtube.com" | "youtube.com" | "m.youtube.com"))) {
+                return Err(AppError::Validation("Enter a YouTube video link.".into()));
+            }
+            doc.insert("trailerUrl", link);
+        }
+        if let Some(raw) = input.accommodation_form_url {
+            let link = raw.trim();
+            if !link.is_empty() && !valid_google_form(link) {
+                return Err(AppError::Validation("Enter a Google Forms responder link (forms.gle or docs.google.com/forms) or clear the field.".into()));
+            }
+            doc.insert("accommodationFormUrl", link);
+        }
+        if let Some(links) = input.instagram_links {
+            let links = clean_contact_entries(links);
+            for link in &links {
+                let valid = url::Url::parse(link).is_ok_and(|url| {
+                    url.scheme() == "https" && matches!(url.host_str(), Some("instagram.com" | "www.instagram.com"))
+                        && url.username().is_empty() && url.password().is_none()
+                        && url.port().is_none() && !url.path().trim_matches('/').is_empty()
+                });
+                if !valid {
+                    return Err(AppError::Validation("Enter a full HTTPS Instagram link for each account.".into()));
+                }
+            }
+            doc.insert("instagramLinks", links);
+        }
+        for (key, group) in [("sponsorship", input.sponsorship), ("publicity", input.publicity)] {
+            if let Some(group) = group {
+                let email = group.email.trim();
+                if !email.is_empty() && email.parse::<lettre::Address>().is_err() {
+                    return Err(AppError::Validation(format!("Enter a valid {key} email.")));
+                }
+                let phones = clean_contact_entries(group.phones);
+                for phone in &phones {
+                    let digits = phone.bytes().filter(u8::is_ascii_digit).count();
+                    if !(7..=15).contains(&digits) || !phone.strip_prefix('+').unwrap_or(phone).chars().all(|c| c.is_ascii_digit() || " ()-".contains(c)) {
+                        return Err(AppError::Validation(format!("Enter one {key} phone number per line.")));
+                    }
+                }
+                doc.insert(key, doc! { "email": email, "phones": phones });
+            }
+        }
+        if let Some(phones) = input.additional_phones {
+            let phones = clean_contact_entries(phones);
+            for phone in &phones {
+                let digits = phone.bytes().filter(u8::is_ascii_digit).count();
+                if !(7..=15).contains(&digits) || !phone.trim_start_matches('+').chars().all(|c| c.is_ascii_digit() || " ()-".contains(c)) || phone.starts_with("++") {
+                    return Err(AppError::Validation("Enter a contact number with 7 to 15 digits.".into()));
+                }
+            }
+            doc.insert("additionalPhones", phones);
+        }
         let filter = doc! {};
         let options = mongodb::options::UpdateOptions::builder().upsert(true).build();
         self.db
@@ -654,34 +768,11 @@ impl PublicService {
         doc.insert("price", input.price.unwrap_or(0));
         doc.insert("image_url", input.image_url.unwrap_or_default());
         doc.insert("updated_at", now);
-        // id is a string in mock ("pine"/"oak"/"alder"); try ObjectId first then string.
-        let oid_res = oid_from_hex(id);
-        let updated = match oid_res {
-            Ok(oid) => self
-                .db
-                .mess_options
-                .find_one_and_update(
-                    doc! { "_id": oid },
-                    doc! { "$set": doc },
-                    mongodb::options::FindOneAndUpdateOptions::builder()
-                        .return_document(mongodb::options::ReturnDocument::After)
-                        .build(),
-                )
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?,
-            Err(_) => self
-                .db
-                .mess_options
-                .find_one_and_update(
-                    doc! { "_id": id },
-                    doc! { "$set": doc },
-                    mongodb::options::FindOneAndUpdateOptions::builder()
-                        .return_document(mongodb::options::ReturnDocument::After)
-                        .build(),
-                )
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?,
-        };
+        let updated = self.db.mess_options.find_one_and_update(
+            mess_id_filter(id), doc! { "$set": doc, "$unset": { "imageUrl": "" } },
+            mongodb::options::FindOneAndUpdateOptions::builder()
+                .return_document(mongodb::options::ReturnDocument::After).build()
+        ).await.map_err(|e| AppError::Internal(e.to_string()))?;
         match updated {
             Some(d) => bson::from_bson::<MessOption>(bson::Bson::Document(d)).map_err(|e| AppError::Internal(e.to_string())),
             None => Err(AppError::NotFound("Mess option not found.".into())),
@@ -689,10 +780,7 @@ impl PublicService {
     }
 
     pub async fn delete_mess_option(&self, id: &str) -> AppResult<()> {
-        let filter = match oid_from_hex(id) {
-            Ok(oid) => doc! { "_id": oid },
-            Err(_) => doc! { "_id": id },
-        };
+        let filter = mess_id_filter(id);
         let result = self
             .db
             .mess_options
@@ -802,6 +890,13 @@ fn slugify(s: &str) -> String {
         .join("-")
 }
 
+pub(crate) fn mess_id_filter(id: &str) -> Document {
+    match oid_from_hex(id) {
+        Ok(oid) => doc! { "_id": { "$in": [id, oid] } },
+        Err(_) => doc! { "_id": id },
+    }
+}
+
 fn rename_fields(doc: &mut Document, fields: &[(&str, &str)]) {
     for (camel_case, snake_case) in fields {
         if let Some(value) = doc.remove(*camel_case) {
@@ -820,6 +915,30 @@ fn parse_iso(s: Option<&str>) -> Option<bson::DateTime> {
         })
         .ok()?;
     Some(bson::DateTime::from_millis(dt.timestamp_millis()))
+}
+
+fn clean_contact_entries(entries: Vec<String>) -> Vec<String> {
+    let mut result = Vec::new();
+    for entry in entries {
+        let entry = entry.trim().to_owned();
+        if !entry.is_empty() && !result.contains(&entry) {
+            result.push(entry);
+        }
+    }
+    result
+}
+
+fn valid_google_form(link: &str) -> bool {
+    let Ok(url) = url::Url::parse(link) else { return false };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return false;
+    }
+    let path = url.path().trim_end_matches('/');
+    match url.host_str() {
+        Some("forms.gle") => path.strip_prefix('/').is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric())),
+        Some("docs.google.com") => path.starts_with("/forms/") && path.ends_with("/viewform"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -871,4 +990,14 @@ mod tests {
         };
         assert!(bson::from_document::<Sponsor>(legacy_duplicate).is_err());
     }
+}
+
+fn validated_link(raw: &str) -> AppResult<String> {
+    let link = raw.trim();
+    if !link.is_empty() && !url::Url::parse(link).is_ok_and(|u|
+        matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none()
+    ) {
+        return Err(AppError::Validation("Enter a full HTTP or HTTPS link.".into()));
+    }
+    Ok(link.to_owned())
 }

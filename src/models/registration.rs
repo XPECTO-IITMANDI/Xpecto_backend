@@ -17,8 +17,8 @@ pub struct Registration {
     pub target_id: Option<ObjectId>,
     #[serde(default, alias = "target_name")]
     pub target_name: String,
-    #[serde(default, alias = "mess_option")]
-    pub mess_option: Option<ObjectId>,
+    #[serde(default, alias = "mess_option", deserialize_with = "super::mess::read_id")]
+    pub mess_option: Option<String>,
     #[serde(default, alias = "mess_name")]
     pub mess_name: String,
     #[serde(default, alias = "transaction_id")]
@@ -105,7 +105,7 @@ impl Registration {
             kind: self.kind.clone(),
             target_id: self.target_id.map(|o| o.to_hex()),
             target_name: self.target_name.clone(),
-            mess_option: self.mess_option.map(|o| o.to_hex()),
+            mess_option: self.mess_option.clone(),
             mess_name: self.mess_name.clone(),
             transaction_id: self.transaction_id.clone(),
             screenshot_url: self.screenshot_url.clone(),
@@ -136,7 +136,9 @@ impl Registration {
 #[derive(Debug, Deserialize)]
 pub struct RegistrationQuery {
     pub kind: Option<String>,
+    #[serde(alias = "targetId")]
     pub target_id: Option<String>,
     pub status: Option<String>,
+    #[serde(alias = "messOption")]
     pub mess_option: Option<String>,
 }

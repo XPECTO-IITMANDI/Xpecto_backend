@@ -50,9 +50,10 @@ pub async fn create_registration(
     let target_id = oid_from_hex(&target_id_s).map_err(|_| AppError::Validation("Invalid targetId".into()))?;
     let user_id = oid_from_hex(&current_user.id).map_err(|_| AppError::Validation("Invalid user id".into()))?;
 
-    let screenshot_url = match file {
+    let (screenshot_url, amount) = match file {
         Some((file_name, content_type, bytes)) => {
-            upload_service.save_uploaded_file(&bytes, &content_type, &file_name).await?
+            let url = upload_service.save_uploaded_file(&bytes, &content_type, &file_name).await?;
+            (url, 0)
         }
         None => return Err(AppError::Validation("screenshot is required".into())),
     };
@@ -112,27 +113,26 @@ pub async fn create_mess_registration(
     let transaction_id = req("transactionId")?;
     let payment_method = payment_method_of(&texts);
 
-    let mess_option = oid_from_hex(&mess_option_s).map_err(|_| AppError::Validation("Invalid messOption".into()))?;
+    let option = state.db.mess_options.find_one(
+        crate::services::public_service::mess_id_filter(&mess_option_s), None
+    ).await.map_err(|e| AppError::Internal(e.to_string()))?
+        .ok_or_else(|| AppError::Validation("Unknown mess option.".into()))?;
+    let option: crate::models::mess::MessOption = bson::from_document(option)
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     let user_id = oid_from_hex(&current_user.id).map_err(|_| AppError::Validation("Invalid user id".into()))?;
 
     let (screenshot_url, amount) = match file {
         Some((file_name, content_type, bytes)) => {
             let url = upload_service.save_uploaded_file(&bytes, &content_type, &file_name).await?;
-            // Determine amount from mess option.
-            let db = &state.db;
-            let mo = db.mess_options.find_one(mongodb::bson::doc! { "_id": mess_option }, None).await.map_err(|e| AppError::Internal(e.to_string()))?;
-            let amt = mo.map(|d| d.get_i64("price").unwrap_or(0)).unwrap_or(0);
-            (url, amt)
+            (url, option.price)
         }
         None => return Err(AppError::Validation("screenshot is required".into())),
     };
 
-    let db = &state.db;
-    let mess_name = db.mess_options.find_one(mongodb::bson::doc! { "_id": mess_option }, None).await.map_err(|e| AppError::Internal(e.to_string()))?
-        .map(|d| d.get_str("name").unwrap_or("").to_string()).unwrap_or_default();
 
-    let svc = RegistrationService::new(db.clone());
-    let reg = svc.create_mess_registration(&user_id, &mess_option, &mess_name, &transaction_id, &screenshot_url, amount, &payment_method).await?;
+
+    let svc = RegistrationService::new(state.db.clone());
+    let reg = svc.create_mess_registration(&user_id, &mess_option_s, &option.name, &transaction_id, &screenshot_url, amount, &payment_method).await?;
 
     Ok(Json(json!({ "registration": reg })))
 }
