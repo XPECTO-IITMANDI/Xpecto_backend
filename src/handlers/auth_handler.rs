@@ -46,7 +46,7 @@ pub async fn forgot_password(
     {
         Ok(()) | Err(crate::errors::AppError::RateLimited(_)) => Ok(Json(json!({
             "ok": true,
-            "message": "If the account exists, a password reset OTP was sent."
+            "message": "If this address is registered and eligible, a reset code will arrive shortly. Requests are limited to two per email per UTC day."
         }))),
         Err(error) => Err(error),
     }
