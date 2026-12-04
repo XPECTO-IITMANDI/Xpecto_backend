@@ -291,16 +291,27 @@ impl AuthService {
         let mut doc = self.db.users.find_one(doc! { "email": &input.email }, None).await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let Some(mut doc) = doc.take() else {
+            tracing::info!("Password reset request suppressed: no matching account");
             return Ok(()); // Do not disclose whether an account exists.
         };
-        resend_guard(&mut doc, "reset", now)?;
+        if let Err(error) = resend_guard(&mut doc, "reset", now) {
+            tracing::info!("Password reset request suppressed by resend cooldown");
+            return Err(error);
+        }
         let otp = generate_otp();
         let otp_hash = hash_password(&otp)?;
         let user_id = doc
             .get_object_id("_id")
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let request_day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        claim_daily_reset_request(&self.db.users, user_id.clone(), &request_day, &doc).await?;
+        if let Err(error) =
+            claim_daily_reset_request(&self.db.users, user_id.clone(), &request_day, &doc).await
+        {
+            if matches!(&error, AppError::RateLimited(_)) {
+                tracing::info!("Password reset request suppressed by daily limit");
+            }
+            return Err(error);
+        }
         let expires = mongodb::bson::DateTime::from_millis(now.timestamp_millis() + 10 * 60 * 1000);
         self.db.users.update_one(
             doc! { "_id": &user_id },
@@ -320,6 +331,20 @@ impl AuthService {
                 doc! { "$unset": { "reset_last_sent": "", "reset_otp_hash": "", "reset_otp_expires": "", "reset_otp_attempts": "" } },
                 None,
             ).await.map_err(|e| AppError::Internal(e.to_string()))?;
+            if let Err(rollback_error) = self.db.users.update_one(
+                doc! {
+                    "_id": &user_id,
+                    "reset_request_day": &request_day,
+                    "reset_request_count": { "$gt": 0 },
+                },
+                doc! { "$inc": { "reset_request_count": -1 } },
+                None,
+            ).await {
+                tracing::error!(
+                    "Failed to release password reset quota after email delivery failure: {}",
+                    rollback_error
+                );
+            }
             tracing::warn!("Password reset delivery failed: {}", error);
             return Err(AppError::Internal("Could not send the reset email. Please try again.".into()));
         }
