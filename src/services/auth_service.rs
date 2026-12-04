@@ -1,7 +1,8 @@
 use axum::http::HeaderValue;
 use argon2::{password_hash::rand_core::OsRng, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use jsonwebtoken::{encode, EncodingKey, Header};
-use mongodb::bson::{doc, oid::ObjectId};
+use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
+use mongodb::Collection;
 use rand::Rng;
 use tracing::info;
 
@@ -15,6 +16,7 @@ use crate::services::mailer_service;
 
 const TOKEN_COOKIE: &str = "xpecto_token";
 pub(crate) const DEFAULT_ADMIN_EMAIL: &str = "b25347@students.iitmandi.ac.in";
+const DAILY_RESET_REQUEST_LIMIT: i64 = 2;
 
 /// Build the Set-Cookie header value for a session token.
 pub fn set_token_cookie(config: &Config, token: &str) -> HeaderValue {
@@ -294,9 +296,14 @@ impl AuthService {
         resend_guard(&mut doc, "reset", now)?;
         let otp = generate_otp();
         let otp_hash = hash_password(&otp)?;
+        let user_id = doc
+            .get_object_id("_id")
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let request_day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        claim_daily_reset_request(&self.db.users, user_id.clone(), &request_day, &doc).await?;
         let expires = mongodb::bson::DateTime::from_millis(now.timestamp_millis() + 10 * 60 * 1000);
         self.db.users.update_one(
-            doc! { "email": &input.email },
+            doc! { "_id": &user_id },
             doc! { "$set": {
                 "reset_otp_hash": &otp_hash,
                 "reset_otp_expires": expires,
@@ -309,7 +316,7 @@ impl AuthService {
         let name = doc.get_str("name").unwrap_or("XPECTO user").to_string();
         if let Err(error) = mailer_service::send_otp_email(&input.email, &name, &otp, "password-reset").await {
             self.db.users.update_one(
-                doc! { "email": &input.email, "reset_otp_hash": &otp_hash },
+                doc! { "_id": &user_id, "reset_otp_hash": &otp_hash },
                 doc! { "$unset": { "reset_last_sent": "", "reset_otp_hash": "", "reset_otp_expires": "", "reset_otp_attempts": "" } },
                 None,
             ).await.map_err(|e| AppError::Internal(e.to_string()))?;
@@ -390,13 +397,107 @@ fn generate_otp() -> String {
 }
 
 fn resend_guard(doc: &mut mongodb::bson::Document, purpose: &str, now: mongodb::bson::DateTime) -> AppResult<()> {
-    let last_key = if purpose == "reset" { "reset_last_sent" } else { "verification_last_sent" };
+    let last_key = if purpose == "reset" {
+        "reset_last_sent"
+    } else {
+        "verification_last_sent"
+    };
     if let Ok(last) = doc.get_datetime(last_key) {
         if now.timestamp_millis() - last.timestamp_millis() < 60 * 1000 {
-            return Err(AppError::TooLarge("Please wait before requesting another OTP.".into()));
+            return Err(AppError::RateLimited(
+                "Please wait before requesting another OTP.".into(),
+            ));
         }
     }
     Ok(())
+}
+
+async fn claim_daily_reset_request(
+    users: &Collection<Document>,
+    user_id: ObjectId,
+    request_day: &str,
+    initial_user: &Document,
+) -> AppResult<()> {
+    let mut current_user = initial_user.clone();
+    for _ in 0..3 {
+        let current_day = current_user.get_str("reset_request_day").ok();
+        let current_count = current_user
+            .get_i64("reset_request_count")
+            .ok()
+            .or_else(|| {
+                current_user
+                    .get_i32("reset_request_count")
+                    .ok()
+                    .map(i64::from)
+            });
+        let Some(next_count) = next_daily_reset_count(current_day, current_count, request_day)
+        else {
+            return Err(AppError::RateLimited(
+                "The daily password reset request limit has been reached.".into(),
+            ));
+        };
+
+        let mut filter = doc! { "_id": &user_id };
+        filter.insert(
+            "reset_request_day",
+            current_user
+                .get("reset_request_day")
+                .cloned()
+                .unwrap_or_else(|| Bson::Document(doc! { "$exists": false })),
+        );
+        filter.insert(
+            "reset_request_count",
+            current_user
+                .get("reset_request_count")
+                .cloned()
+                .unwrap_or_else(|| Bson::Document(doc! { "$exists": false })),
+        );
+
+        let update = users
+            .update_one(
+                filter,
+                doc! { "$set": {
+                    "reset_request_day": request_day,
+                    "reset_request_count": next_count,
+                } },
+                None,
+            )
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if update.matched_count > 0 {
+            return Ok(());
+        }
+
+        let Some(refreshed_user) = users
+            .find_one(doc! { "_id": &user_id }, None)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+        else {
+            return Ok(());
+        };
+        current_user = refreshed_user;
+    }
+
+    Err(AppError::Internal(
+        "Could not reserve a password reset request. Please try again.".into(),
+    ))
+}
+
+fn next_daily_reset_count(
+    current_day: Option<&str>,
+    current_count: Option<i64>,
+    request_day: &str,
+) -> Option<i32> {
+    if current_day != Some(request_day) {
+        return Some(1);
+    }
+
+    let current_count = current_count.unwrap_or(0).max(0);
+    if current_count >= DAILY_RESET_REQUEST_LIMIT {
+        None
+    } else {
+        Some((current_count + 1) as i32)
+    }
 }
 
 fn verify_otp_guard(doc: &mongodb::bson::Document, purpose: &str, otp: &str, now: mongodb::bson::DateTime) -> AppResult<()> {
@@ -434,4 +535,26 @@ fn verify_password(password: &str, hash: &str) -> AppResult<bool> {
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed_hash)
         .is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_daily_reset_count;
+
+    #[test]
+    fn daily_reset_quota_allows_two_requests_then_blocks_until_next_utc_day() {
+        assert_eq!(next_daily_reset_count(None, None, "2026-04-02"), Some(1));
+        assert_eq!(
+            next_daily_reset_count(Some("2026-04-02"), Some(1), "2026-04-02"),
+            Some(2)
+        );
+        assert_eq!(
+            next_daily_reset_count(Some("2026-04-02"), Some(2), "2026-04-02"),
+            None
+        );
+        assert_eq!(
+            next_daily_reset_count(Some("2026-04-02"), Some(2), "2026-04-03"),
+            Some(1)
+        );
+    }
 }

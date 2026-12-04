@@ -1,4 +1,4 @@
-//! Sends the approval / rejection emails after an admin decides a registration.
+//! Sends password-reset and registration decision emails.
 //!
 //! Configured entirely through environment variables (see backend/.env.example).
 //! If SMTP is not configured the app still works: the email is skipped and a warning is logged.
@@ -61,26 +61,67 @@ struct MailConfig {
     contact_email: String,
 }
 
-fn load_mail_env() {
+fn load_mail_env() -> std::collections::HashMap<String, String> {
+    // Load the backend-local file even when the process was started from another directory.
+    let package_env = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env");
+    let file_values = package_mail_env_values(&package_env);
+    let _ = dotenvy::from_path(&package_env);
     // Deployment variables take precedence. dotenvy also handles quoting and comments.
     let _ = dotenvy::dotenv();
     let _ = dotenvy::from_path("backend/.env");
+    file_values
+}
+
+fn package_mail_env_values(package_env: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let mut file_values = std::collections::HashMap::new();
+    if package_env.is_file() {
+        match dotenvy::from_path_iter(&package_env) {
+            Ok(entries) => {
+                for entry in entries {
+                    if let Ok((key, value)) = entry {
+                        file_values.insert(key, value);
+                    } else {
+                        warn!("Could not parse an entry in the backend .env file.");
+                    }
+                }
+            }
+            Err(_) => warn!("Could not read the backend .env file."),
+        }
+    }
+    file_values
 }
 
 impl MailConfig {
-    /// Returns None when SMTP_HOST / SMTP_USERNAME / SMTP_PASSWORD are not all set.
+    /// Returns None when SMTP_HOST, SMTP_USERNAME, or an SMTP password is missing.
     fn from_env() -> Option<Self> {
-        load_mail_env();
-        let get = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let host = get("SMTP_HOST")?;
-        let username = get("SMTP_USERNAME")?;
-        let password = get("SMTP_APP_PASSWORD").map(|value| {
+        let file_values = load_mail_env();
+        let get = |k: &str| mail_env_value(std::env::var(k).ok(), file_values.get(k));
+        let host = get("SMTP_HOST");
+        let username = get("SMTP_USERNAME");
+        let password = get("SMTP_APP_PASSWORD").or_else(|| get("SMTP_PASSWORD"));
+        let mut missing = Vec::new();
+        if host.is_none() {
+            missing.push("SMTP_HOST");
+        }
+        if username.is_none() {
+            missing.push("SMTP_USERNAME");
+        }
+        if password.is_none() {
+            missing.push("SMTP_APP_PASSWORD or SMTP_PASSWORD");
+        }
+        if !missing.is_empty() {
+            warn!("SMTP not configured; missing {}", missing.join(", "));
+            return None;
+        }
+        let host = host?;
+        let username = username?;
+        let password = password.map(|value| {
             if host.eq_ignore_ascii_case("smtp.gmail.com") {
                 value.split_whitespace().collect()
             } else {
                 value
             }
-        }).or_else(|| get("SMTP_PASSWORD"))?;
+        })?;
         Some(Self {
             host,
             port: get("SMTP_PORT").and_then(|v| v.parse().ok()).unwrap_or(587),
@@ -95,10 +136,17 @@ impl MailConfig {
     }
 }
 
+fn mail_env_value(environment_value: Option<String>, file_value: Option<&String>) -> Option<String> {
+    environment_value
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| file_value.cloned().filter(|value| !value.trim().is_empty()))
+        .map(|value| value.trim().to_string())
+}
+
 /// Call after `decide_registration` succeeds. Never returns an error; failures are logged.
 pub async fn send_decision_email(reg: &RegistrationView) {
     let Some(cfg) = MailConfig::from_env() else {
-        warn!("SMTP not configured (SMTP_HOST/SMTP_USERNAME/SMTP_PASSWORD); skipping decision email for registration {}", reg.id);
+        warn!("SMTP is not configured; skipping decision email for registration {}", reg.id);
         return;
     };
     let Some(user) = reg.user.as_ref().filter(|u| !u.email.trim().is_empty()) else {
@@ -261,6 +309,7 @@ fn build_email(cfg: &MailConfig, reg: &RegistrationView, user_name: &str, approv
     for (k, v) in &rows {
         text.push_str(&format!("{}: {}\n", k, v));
     }
+
     text.push_str(&format!("\n{}:\n", extra_title));
     for l in &extra_lines {
         text.push_str(&format!("- {}\n", l));
@@ -314,4 +363,38 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mail_env_value;
+
+    #[test]
+    fn blank_process_value_falls_back_to_env_file() {
+        let file_value = "from-file".to_string();
+        assert_eq!(
+            mail_env_value(Some(" ".to_string()), Some(&file_value)),
+            Some("from-file".to_string())
+        );
+    }
+
+    #[test]
+    fn nonblank_process_value_overrides_env_file() {
+        let file_value = "from-file".to_string();
+        assert_eq!(
+            mail_env_value(Some("from-process".to_string()), Some(&file_value)),
+            Some("from-process".to_string())
+        );
+    }
+
+    #[test]
+    fn package_env_file_includes_a_smtp_password_when_present() {
+        let package_env = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env");
+        if package_env.is_file() {
+            let values = super::package_mail_env_values(&package_env);
+            let password = mail_env_value(None, values.get("SMTP_APP_PASSWORD"))
+                .or_else(|| mail_env_value(None, values.get("SMTP_PASSWORD")));
+            assert!(password.is_some());
+        }
+    }
 }
