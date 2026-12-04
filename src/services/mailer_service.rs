@@ -1,7 +1,8 @@
 //! Sends password-reset and registration decision emails.
 //!
-//! Configured entirely through environment variables (see backend/.env.example).
-//! If SMTP is not configured the app still works: the email is skipped and a warning is logged.
+//! Configured through environment variables (see backend/.env.example).
+//! Resend's HTTPS API is preferred when configured; SMTP remains available as an alternative.
+//! If email delivery is not configured, OTP sends fail and decision emails are skipped with a warning.
 //! Sending never fails the admin's approve/reject action - errors are only logged.
 
 use lettre::{
@@ -15,7 +16,7 @@ use crate::models::registration::RegistrationView;
 
 pub async fn send_otp_email(to_email: &str, to_name: &str, otp: &str, purpose: &str) -> anyhow::Result<()> {
     let Some(cfg) = MailConfig::from_env() else {
-        return Err(anyhow::anyhow!("SMTP is not configured"));
+        return Err(anyhow::anyhow!("Email delivery is not configured"));
     };
     let subject = if purpose == "password-reset" {
         "XPECTO password reset OTP"
@@ -37,24 +38,44 @@ pub async fn send_otp_email(to_email: &str, to_name: &str, otp: &str, purpose: &
         name = to_name,
         otp = otp,
     );
+    let provider = cfg.transport.provider_name();
     match send(&cfg, to_email, to_name, subject, text, html).await {
         Ok(()) => {
-            info!("{} OTP email sent to {}", purpose, to_email);
+            info!("{} OTP email accepted by {} for {}", purpose, provider, to_email);
             Ok(())
         }
         Err(e) => {
-            warn!("failed to send {} OTP email to {}: {}", purpose, to_email, e);
+            warn!(
+                "failed to send {} OTP email via {} to {}: {}",
+                purpose, provider, to_email, e
+            );
             Err(e)
         }
     }
 }
 
+enum MailTransport {
+    Resend { api_key: String, from: String },
+    Smtp {
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        from_email: String,
+    },
+}
+
+impl MailTransport {
+    fn provider_name(&self) -> &'static str {
+        match self {
+            Self::Resend { .. } => "Resend API",
+            Self::Smtp { .. } => "SMTP",
+        }
+    }
+}
+
 struct MailConfig {
-    host: String,
-    port: u16,
-    username: String,
-    password: String,
-    from_email: String,
+    transport: MailTransport,
     from_name: String,
     venue: String,
     dates: String,
@@ -92,46 +113,59 @@ fn package_mail_env_values(package_env: &std::path::Path) -> std::collections::H
 }
 
 impl MailConfig {
-    /// Returns None when SMTP_HOST, SMTP_USERNAME, or an SMTP password is missing.
     fn from_env() -> Option<Self> {
         let file_values = load_mail_env();
         let get = |k: &str| mail_env_value(std::env::var(k).ok(), file_values.get(k));
-        let host = get("SMTP_HOST");
-        let username = get("SMTP_USERNAME");
-        let password = get("SMTP_APP_PASSWORD").or_else(|| get("SMTP_PASSWORD"));
-        let mut missing = Vec::new();
-        if host.is_none() {
-            missing.push("SMTP_HOST");
-        }
-        if username.is_none() {
-            missing.push("SMTP_USERNAME");
-        }
-        if password.is_none() {
-            missing.push("SMTP_APP_PASSWORD or SMTP_PASSWORD");
-        }
-        if !missing.is_empty() {
-            warn!("SMTP not configured; missing {}", missing.join(", "));
-            return None;
-        }
-        let host = host?;
-        let username = username?;
-        let password = password.map(|value| {
-            if host.eq_ignore_ascii_case("smtp.gmail.com") {
-                value.split_whitespace().collect()
-            } else {
-                value
+        let transport = if let Some(api_key) = get("RESEND_API_KEY") {
+            let Some(from) = get("RESEND_FROM") else {
+                warn!("Resend is configured but RESEND_FROM is missing");
+                return None;
+            };
+            MailTransport::Resend { api_key, from }
+        } else {
+            let host = get("SMTP_HOST");
+            let username = get("SMTP_USERNAME");
+            let password = get("SMTP_APP_PASSWORD").or_else(|| get("SMTP_PASSWORD"));
+            let mut missing = Vec::new();
+            if host.is_none() {
+                missing.push("SMTP_HOST");
             }
-        })?;
+            if username.is_none() {
+                missing.push("SMTP_USERNAME");
+            }
+            if password.is_none() {
+                missing.push("SMTP_APP_PASSWORD or SMTP_PASSWORD");
+            }
+            if !missing.is_empty() {
+                warn!(
+                    "Email delivery is not configured; set RESEND_API_KEY and RESEND_FROM or configure {}",
+                    missing.join(", ")
+                );
+                return None;
+            }
+            let host = host?;
+            let username = username?;
+            let password = password.map(|value| {
+                if host.eq_ignore_ascii_case("smtp.gmail.com") {
+                    value.split_whitespace().collect()
+                } else {
+                    value
+                }
+            })?;
+            MailTransport::Smtp {
+                host,
+                port: get("SMTP_PORT").and_then(|v| v.parse().ok()).unwrap_or(587),
+                from_email: get("MAIL_FROM").unwrap_or_else(|| username.clone()),
+                username,
+                password,
+            }
+        };
         Some(Self {
-            host,
-            port: get("SMTP_PORT").and_then(|v| v.parse().ok()).unwrap_or(587),
-            from_email: get("MAIL_FROM").unwrap_or_else(|| username.clone()),
+            transport,
             from_name: get("MAIL_FROM_NAME").unwrap_or_else(|| "XPECTO".into()),
             venue: get("FEST_VENUE").unwrap_or_else(|| "IIT Mandi".into()),
             dates: get("FEST_DATES").unwrap_or_else(|| "20-22 February 2027".into()),
             contact_email: get("CONTACT_EMAIL").unwrap_or_else(|| "xpecto@students.iitmandi.ac.in".into()),
-            username,
-            password,
         })
     }
 }
@@ -146,7 +180,7 @@ fn mail_env_value(environment_value: Option<String>, file_value: Option<&String>
 /// Call after `decide_registration` succeeds. Never returns an error; failures are logged.
 pub async fn send_decision_email(reg: &RegistrationView) {
     let Some(cfg) = MailConfig::from_env() else {
-        warn!("SMTP is not configured; skipping decision email for registration {}", reg.id);
+        warn!("Email delivery is not configured; skipping decision email for registration {}", reg.id);
         return;
     };
     let Some(user) = reg.user.as_ref().filter(|u| !u.email.trim().is_empty()) else {
@@ -162,9 +196,16 @@ pub async fn send_decision_email(reg: &RegistrationView) {
 
     let (subject, text, html) = build_email(&cfg, reg, &user.name, approved);
 
+    let provider = cfg.transport.provider_name();
     match send(&cfg, &user.email, &user.name, &subject, text, html).await {
-        Ok(()) => info!("{} email sent to {} for registration {}", reg.status, user.email, reg.id),
-        Err(e) => warn!("failed to send {} email to {} for registration {}: {}", reg.status, user.email, reg.id, e),
+        Ok(()) => info!(
+            "{} email accepted by {} for {} for registration {}",
+            reg.status, provider, user.email, reg.id
+        ),
+        Err(e) => warn!(
+            "failed to send {} email via {} to {} for registration {}: {}",
+            reg.status, provider, user.email, reg.id, e
+        ),
     }
 }
 
@@ -176,26 +217,65 @@ async fn send(
     text: String,
     html: String,
 ) -> anyhow::Result<()> {
-    let from: Mailbox = format!("{} <{}>", cfg.from_name, cfg.from_email).parse()?;
-    let to: Mailbox = format!("{} <{}>", to_name.replace(['<', '>', '"'], ""), to_email.trim()).parse()?;
+    match &cfg.transport {
+        MailTransport::Resend { api_key, from } => {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?;
+            let response = client
+                .post("https://api.resend.com/emails")
+                .bearer_auth(api_key)
+                .json(&serde_json::json!({
+                    "from": from,
+                    "to": [to_email.trim()],
+                    "subject": subject,
+                    "reply_to": cfg.contact_email,
+                    "text": text,
+                    "html": html,
+                }))
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await?;
+                anyhow::bail!("Resend API returned HTTP {status}: {body}");
+            }
+            Ok(())
+        }
+        MailTransport::Smtp {
+            host,
+            port,
+            username,
+            password,
+            from_email,
+        } => {
+            let from: Mailbox = format!("{} <{}>", cfg.from_name, from_email).parse()?;
+            let to: Mailbox =
+                format!("{} <{}>", to_name.replace(['<', '>', '"'], ""), to_email.trim()).parse()?;
 
-    let message = Message::builder()
-        .from(from)
-        .reply_to(cfg.contact_email.parse()?)
-        .to(to)
-        .subject(subject)
-        .multipart(MultiPart::alternative_plain_html(text, html))?;
+            let message = Message::builder()
+                .from(from)
+                .reply_to(cfg.contact_email.parse()?)
+                .to(to)
+                .subject(subject)
+                .multipart(MultiPart::alternative_plain_html(text, html))?;
 
-    let creds = Credentials::new(cfg.username.clone(), cfg.password.clone());
-    // Port 465 = implicit TLS; anything else (587) = STARTTLS.
-    let builder = if cfg.port == 465 {
-        AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host)?
-    } else {
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host)?
-    };
-    let mailer = builder.port(cfg.port).credentials(creds).build();
-    mailer.send(message).await?;
-    Ok(())
+            let creds = Credentials::new(username.clone(), password.clone());
+            // Port 465 = implicit TLS; anything else (587) = STARTTLS.
+            let builder = if *port == 465 {
+                AsyncSmtpTransport::<Tokio1Executor>::relay(host)?
+            } else {
+                AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)?
+            };
+            let mailer = builder
+                .port(*port)
+                .credentials(creds)
+                .timeout(Some(std::time::Duration::from_secs(10)))
+                .build();
+            mailer.send(message).await?;
+            Ok(())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -46,7 +46,7 @@ pub async fn forgot_password(
     {
         Ok(()) | Err(crate::errors::AppError::RateLimited(_)) => Ok(Json(json!({
             "ok": true,
-            "message": "If this address is registered and eligible, a reset code will arrive shortly. Requests are limited to two per email per UTC day."
+            "message": "If this address is registered and eligible, a reset code will arrive shortly. Reset emails are limited to five per email in any rolling 30-day period."
         }))),
         Err(error) => Err(error),
     }

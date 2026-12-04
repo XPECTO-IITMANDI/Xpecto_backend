@@ -16,7 +16,8 @@ use crate::services::mailer_service;
 
 const TOKEN_COOKIE: &str = "xpecto_token";
 pub(crate) const DEFAULT_ADMIN_EMAIL: &str = "b25347@students.iitmandi.ac.in";
-const DAILY_RESET_REQUEST_LIMIT: i64 = 2;
+const RESET_REQUEST_LIMIT: usize = 5;
+const RESET_REQUEST_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Build the Set-Cookie header value for a session token.
 pub fn set_token_cookie(config: &Config, token: &str) -> HeaderValue {
@@ -303,17 +304,17 @@ impl AuthService {
         let user_id = doc
             .get_object_id("_id")
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        let request_day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let request_id = ObjectId::new();
         if let Err(error) =
-            claim_daily_reset_request(&self.db.users, user_id.clone(), &request_day, &doc).await
+            claim_reset_request(&self.db.users, user_id.clone(), now, &doc, request_id.clone()).await
         {
             if matches!(&error, AppError::RateLimited(_)) {
-                tracing::info!("Password reset request suppressed by daily limit");
+                tracing::info!("Password reset request suppressed by rolling 30-day limit");
             }
             return Err(error);
         }
         let expires = mongodb::bson::DateTime::from_millis(now.timestamp_millis() + 10 * 60 * 1000);
-        self.db.users.update_one(
+        if let Err(error) = self.db.users.update_one(
             doc! { "_id": &user_id },
             doc! { "$set": {
                 "reset_otp_hash": &otp_hash,
@@ -323,7 +324,17 @@ impl AuthService {
                 "updated_at": now,
             } },
             None,
-        ).await.map_err(|e| AppError::Internal(e.to_string()))?;
+        ).await {
+            if let Err(rollback_error) =
+                release_reset_request(&self.db.users, &user_id, &request_id).await
+            {
+                tracing::error!(
+                    "Failed to release password reset quota after OTP setup failure: {}",
+                    rollback_error
+                );
+            }
+            return Err(AppError::Internal(error.to_string()));
+        }
         let name = doc.get_str("name").unwrap_or("XPECTO user").to_string();
         if let Err(error) = mailer_service::send_otp_email(&input.email, &name, &otp, "password-reset").await {
             self.db.users.update_one(
@@ -331,15 +342,9 @@ impl AuthService {
                 doc! { "$unset": { "reset_last_sent": "", "reset_otp_hash": "", "reset_otp_expires": "", "reset_otp_attempts": "" } },
                 None,
             ).await.map_err(|e| AppError::Internal(e.to_string()))?;
-            if let Err(rollback_error) = self.db.users.update_one(
-                doc! {
-                    "_id": &user_id,
-                    "reset_request_day": &request_day,
-                    "reset_request_count": { "$gt": 0 },
-                },
-                doc! { "$inc": { "reset_request_count": -1 } },
-                None,
-            ).await {
+            if let Err(rollback_error) =
+                release_reset_request(&self.db.users, &user_id, &request_id).await
+            {
                 tracing::error!(
                     "Failed to release password reset quota after email delivery failure: {}",
                     rollback_error
@@ -437,43 +442,33 @@ fn resend_guard(doc: &mut mongodb::bson::Document, purpose: &str, now: mongodb::
     Ok(())
 }
 
-async fn claim_daily_reset_request(
+async fn claim_reset_request(
     users: &Collection<Document>,
     user_id: ObjectId,
-    request_day: &str,
+    now: mongodb::bson::DateTime,
     initial_user: &Document,
+    request_id: ObjectId,
 ) -> AppResult<()> {
     let mut current_user = initial_user.clone();
     for _ in 0..3 {
-        let current_day = current_user.get_str("reset_request_day").ok();
-        let current_count = current_user
-            .get_i64("reset_request_count")
-            .ok()
-            .or_else(|| {
-                current_user
-                    .get_i32("reset_request_count")
-                    .ok()
-                    .map(i64::from)
-            });
-        let Some(next_count) = next_daily_reset_count(current_day, current_count, request_day)
+        let current_history = current_user
+            .get_array("reset_request_history")
+            .map(|history| history.as_slice())
+            .unwrap_or(&[]);
+        let Some(next_history) =
+            next_reset_request_history(current_history, now, request_id.clone())
         else {
             return Err(AppError::RateLimited(
-                "The daily password reset request limit has been reached.".into(),
+                "The password reset request limit has been reached for this 30-day period."
+                    .into(),
             ));
         };
 
         let mut filter = doc! { "_id": &user_id };
         filter.insert(
-            "reset_request_day",
+            "reset_request_history",
             current_user
-                .get("reset_request_day")
-                .cloned()
-                .unwrap_or_else(|| Bson::Document(doc! { "$exists": false })),
-        );
-        filter.insert(
-            "reset_request_count",
-            current_user
-                .get("reset_request_count")
+                .get("reset_request_history")
                 .cloned()
                 .unwrap_or_else(|| Bson::Document(doc! { "$exists": false })),
         );
@@ -481,10 +476,7 @@ async fn claim_daily_reset_request(
         let update = users
             .update_one(
                 filter,
-                doc! { "$set": {
-                    "reset_request_day": request_day,
-                    "reset_request_count": next_count,
-                } },
+                doc! { "$set": { "reset_request_history": Bson::Array(next_history) } },
                 None,
             )
             .await
@@ -508,20 +500,48 @@ async fn claim_daily_reset_request(
     ))
 }
 
-fn next_daily_reset_count(
-    current_day: Option<&str>,
-    current_count: Option<i64>,
-    request_day: &str,
-) -> Option<i32> {
-    if current_day != Some(request_day) {
-        return Some(1);
-    }
+async fn release_reset_request(
+    users: &Collection<Document>,
+    user_id: &ObjectId,
+    request_id: &ObjectId,
+) -> AppResult<()> {
+    users
+        .update_one(
+            doc! { "_id": user_id },
+            doc! { "$pull": { "reset_request_history": { "request_id": request_id } } },
+            None,
+        )
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    Ok(())
+}
 
-    let current_count = current_count.unwrap_or(0).max(0);
-    if current_count >= DAILY_RESET_REQUEST_LIMIT {
+fn next_reset_request_history(
+    history: &[Bson],
+    now: mongodb::bson::DateTime,
+    request_id: ObjectId,
+) -> Option<Vec<Bson>> {
+    let cutoff = now.timestamp_millis() - RESET_REQUEST_WINDOW_MS;
+    let mut recent: Vec<Bson> = history
+        .iter()
+        .filter(|entry| {
+            entry
+                .as_document()
+                .and_then(|document| document.get_datetime("requested_at").ok())
+                .map(|requested_at| requested_at.timestamp_millis() > cutoff)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+
+    if recent.len() >= RESET_REQUEST_LIMIT {
         None
     } else {
-        Some((current_count + 1) as i32)
+        recent.push(Bson::Document(doc! {
+            "request_id": request_id,
+            "requested_at": now,
+        }));
+        Some(recent)
     }
 }
 
@@ -564,22 +584,37 @@ fn verify_password(password: &str, hash: &str) -> AppResult<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::next_daily_reset_count;
+    use super::{next_reset_request_history, RESET_REQUEST_LIMIT, RESET_REQUEST_WINDOW_MS};
+    use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime};
 
     #[test]
-    fn daily_reset_quota_allows_two_requests_then_blocks_until_next_utc_day() {
-        assert_eq!(next_daily_reset_count(None, None, "2026-04-02"), Some(1));
-        assert_eq!(
-            next_daily_reset_count(Some("2026-04-02"), Some(1), "2026-04-02"),
-            Some(2)
-        );
-        assert_eq!(
-            next_daily_reset_count(Some("2026-04-02"), Some(2), "2026-04-02"),
-            None
-        );
-        assert_eq!(
-            next_daily_reset_count(Some("2026-04-02"), Some(2), "2026-04-03"),
-            Some(1)
-        );
+    fn rolling_reset_quota_allows_five_requests_then_blocks() {
+        let now = DateTime::from_millis(2_000_000_000_000);
+        let mut history: Vec<Bson> = Vec::new();
+        for _ in 0..RESET_REQUEST_LIMIT {
+            history = next_reset_request_history(&history, now, ObjectId::new()).unwrap();
+        }
+
+        assert_eq!(history.len(), RESET_REQUEST_LIMIT);
+        assert!(next_reset_request_history(&history, now, ObjectId::new()).is_none());
+    }
+
+    #[test]
+    fn rolling_reset_quota_expires_requests_after_thirty_days() {
+        let now_ms = 2_000_000_000_000;
+        let now = DateTime::from_millis(now_ms);
+        let mut history = vec![Bson::Document(doc! {
+            "request_id": ObjectId::new(),
+            "requested_at": DateTime::from_millis(now_ms - RESET_REQUEST_WINDOW_MS),
+        })];
+        for _ in 0..(RESET_REQUEST_LIMIT - 1) {
+            history.push(Bson::Document(doc! {
+                "request_id": ObjectId::new(),
+                "requested_at": DateTime::from_millis(now_ms - 1),
+            }));
+        }
+
+        let next = next_reset_request_history(&history, now, ObjectId::new()).unwrap();
+        assert_eq!(next.len(), RESET_REQUEST_LIMIT);
     }
 }
