@@ -16,20 +16,24 @@ use crate::services::mailer_service;
 const TOKEN_COOKIE: &str = "xpecto_token";
 pub(crate) const DEFAULT_ADMIN_EMAIL: &str = "b25347@students.iitmandi.ac.in";
 
+/// Cookie attributes. Secure + SameSite=None lets a separately hosted frontend send it over HTTPS;
+/// without HTTPS (LAN testing) browsers reject Secure cookies, so a first-party Lax cookie is used.
+fn cookie_attrs(config: &Config) -> &'static str {
+    if config.cookie_secure { "HttpOnly; Secure; Path=/; SameSite=None" } else { "HttpOnly; Path=/; SameSite=Lax" }
+}
+
 /// Build the Set-Cookie header value for a session token.
 pub fn set_token_cookie(config: &Config, token: &str) -> HeaderValue {
-    format!(
-        "{}={}; HttpOnly; Secure; Path=/; SameSite=None; Max-Age={}",
-        TOKEN_COOKIE, token, config.jwt_expires
-    )
-    .parse()
-    .unwrap_or_else(|_| HeaderValue::from_static(""))
+    format!("{}={}; {}; Max-Age={}", TOKEN_COOKIE, token, cookie_attrs(config), config.jwt_expires)
+        .parse()
+        .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 /// Build the Set-Cookie header value to clear the session token.
 pub fn clear_token_cookie(config: &Config) -> HeaderValue {
-    let _ = config;
-    HeaderValue::from_static("xpecto_token=; HttpOnly; Secure; Path=/; SameSite=None; Max-Age=0")
+    format!("{}=; {}; Max-Age=0", TOKEN_COOKIE, cookie_attrs(config))
+        .parse()
+        .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 pub struct AuthService {

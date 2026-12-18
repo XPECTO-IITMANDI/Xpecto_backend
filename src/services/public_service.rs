@@ -72,10 +72,11 @@ impl PublicService {
         }
     }
 
-    pub async fn get_workshops(&self) -> AppResult<Vec<Workshop>> {
+    /// Workshops, or pronites: both are sessions with a fee and limited seats.
+    pub async fn get_workshops(&self, kind: &str) -> AppResult<Vec<Workshop>> {
         let mut cursor = self
             .db
-            .workshops
+            .seated_coll(kind)
             .find(doc! {}, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -345,7 +346,7 @@ impl PublicService {
         Ok(())
     }
 
-    pub async fn create_workshop(&self, input: WorkshopInput) -> AppResult<Workshop> {
+    pub async fn create_workshop(&self, kind: &str, input: WorkshopInput) -> AppResult<Workshop> {
         let now = crate::database::now();
         let mut doc = bson::to_document(&Workshop {
             id: None,
@@ -380,23 +381,23 @@ impl PublicService {
         doc.insert("updated_at", now);
         let result = self
             .db
-            .workshops
+            .seated_coll(kind)
             .insert_one(doc, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let id = result.inserted_id.as_object_id().unwrap_or_default();
         let doc = self
             .db
-            .workshops
+            .seated_coll(kind)
             .find_one(doc! { "_id": id }, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Workshop not found after create.".into()))?;
+            .ok_or_else(|| AppError::NotFound("Not found after create.".into()))?;
         bson::from_bson(bson::Bson::Document(doc)).map_err(|e| AppError::Internal(e.to_string()))
     }
 
-    pub async fn update_workshop(&self, id: &str, input: WorkshopInput) -> AppResult<Workshop> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid workshop id.".into()))?;
+    pub async fn update_workshop(&self, kind: &str, id: &str, input: WorkshopInput) -> AppResult<Workshop> {
+        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid id.".into()))?;
         let now = crate::database::now();
         let mut doc = doc! {};
         doc.insert("title", input.title);
@@ -415,33 +416,38 @@ impl PublicService {
         doc.insert("venue", input.venue);
         doc.insert("fee", input.fee.unwrap_or(0));
         doc.insert("seats_total", input.seats_total.unwrap_or(0));
-        doc.insert("seats_left", input.seats_left.unwrap_or(0));
+        // Registrations change this count, so it is left alone unless the admin edits it.
+        let mut unset = doc! { "imageUrl": "", "seatsTotal": "" };
+        if let Some(seats_left) = input.seats_left {
+            doc.insert("seats_left", seats_left);
+            unset.insert("seatsLeft", "");
+        }
         doc.insert("updated_at", now);
         self.db
-            .workshops
-            .update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": { "imageUrl": "", "seatsLeft": "", "seatsTotal": "" } }, None)
+            .seated_coll(kind)
+            .update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": unset }, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let doc = self
             .db
-            .workshops
+            .seated_coll(kind)
             .find_one(doc! { "_id": oid }, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Workshop not found.".into()))?;
+            .ok_or_else(|| AppError::NotFound("Not found.".into()))?;
         bson::from_bson(bson::Bson::Document(doc)).map_err(|e| AppError::Internal(e.to_string()))
     }
 
-    pub async fn delete_workshop(&self, id: &str) -> AppResult<()> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid workshop id.".into()))?;
+    pub async fn delete_workshop(&self, kind: &str, id: &str) -> AppResult<()> {
+        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid id.".into()))?;
         let res = self
             .db
-            .workshops
+            .seated_coll(kind)
             .delete_one(doc! { "_id": oid }, None)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         if res.deleted_count == 0 {
-            return Err(AppError::NotFound("Workshop not found.".into()));
+            return Err(AppError::NotFound("Not found.".into()));
         }
         Ok(())
     }
@@ -645,6 +651,11 @@ impl PublicService {
                 return Err(AppError::Validation("Enter a Google Forms responder link (forms.gle or docs.google.com/forms) or clear the field.".into()));
             }
             doc.insert("accommodationFormUrl", link);
+        }
+        for (key, open) in [("accommodationOpen", input.accommodation_open), ("messOpen", input.mess_open), ("pronitesOpen", input.pronites_open)] {
+            if let Some(open) = open {
+                doc.insert(key, open);
+            }
         }
         if let Some(links) = input.instagram_links {
             let links = clean_contact_entries(links);

@@ -3,7 +3,7 @@ use axum::middleware;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
-use crate::handlers::{admin_handler, upload_handler};
+use crate::handlers::{admin_handler, pass_handler, pronite_handler, upload_handler};
 use crate::middleware::auth::require_admin;
 use crate::middleware::AppState;
 
@@ -36,6 +36,8 @@ pub fn routes(state: AppState) -> Router {
             "/admin/workshops/{id}",
             put(admin_handler::admin_workshop_update).delete(admin_handler::admin_workshop_delete),
         )
+        .route("/admin/pronites", post(pronite_handler::create))
+        .route("/admin/pronites/{id}", put(pronite_handler::update).delete(pronite_handler::remove))
         .route("/admin/team", post(admin_handler::admin_team_create))
         .route(
             "/admin/team/{id}",
@@ -62,11 +64,15 @@ pub fn routes(state: AppState) -> Router {
             "/admin/registrations/{id}/{action}",
             post(admin_handler::admin_decide_registration),
         )
+        .route("/admin/verify/{code}", get(pass_handler::verify))
+        .route("/admin/check-in-station", get(pass_handler::station))
+        .route("/admin/check-ins", post(pass_handler::check_in))
+        .route("/admin/check-ins/{id}", delete(pass_handler::undo_check_in))
         .route(
-            "/admin/registrations/{id}/verify",
-            get(admin_handler::admin_verify_registration),
+            "/admin/mess/registrations",
+            get(admin_handler::admin_mess_registrations).post(admin_handler::admin_assign_mess),
         )
-        .route("/admin/mess/registrations", get(admin_handler::admin_mess_registrations))
+        .route("/admin/participants", get(admin_handler::admin_participants))
         .route(
             "/admin/mess/registrations/{id}/{action}",
             post(admin_handler::admin_decide_registration),
@@ -77,8 +83,6 @@ pub fn routes(state: AppState) -> Router {
         )
         .route("/admin/admins", get(admin_handler::admin_admins_list).post(admin_handler::admin_add_admin))
         .route("/admin/admins/{email}", delete(admin_handler::admin_remove_admin))
-        .route("/admin/qrs", get(admin_handler::admin_list_qrs).post(admin_handler::admin_add_qr))
-        .route("/admin/qrs/{id}", delete(admin_handler::admin_remove_qr))
         .route("/admin/notices", get(admin_handler::admin_list_notices).post(admin_handler::admin_add_notice))
         .route("/admin/notices/{id}", delete(admin_handler::admin_remove_notice).put(admin_handler::admin_update_notice))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))

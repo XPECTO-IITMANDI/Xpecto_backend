@@ -35,8 +35,6 @@ pub struct Registration {
     pub team_members: Vec<TeamMemberReg>,
     #[serde(default, alias = "rejection_reason")]
     pub rejection_reason: Option<String>,
-    #[serde(default, alias = "confirmation_qr_url")]
-    pub confirmation_qr_url: Option<String>,
     #[serde(default, alias = "visit_days")]
     pub visit_days: i64,
     #[serde(default, alias = "competition_names")]
@@ -82,7 +80,6 @@ pub struct RegistrationView {
     pub team_members: Vec<TeamMemberReg>,
     pub created_at: String,
     pub rejection_reason: Option<String>,
-    pub confirmation_qr_url: Option<String>,
     pub visit_days: i64,
     pub competition_names: Vec<String>,
     pub payment_method: String,
@@ -118,7 +115,6 @@ impl Registration {
                 .map(|d| d.to_rfc3339_string())
                 .unwrap_or_default(),
             rejection_reason: self.rejection_reason.clone(),
-            confirmation_qr_url: self.confirmation_qr_url.clone(),
             visit_days: self.visit_days,
             competition_names: self.competition_names.clone(),
             payment_method: self.payment_method.clone(),

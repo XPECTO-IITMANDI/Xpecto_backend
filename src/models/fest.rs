@@ -50,6 +50,13 @@ pub struct FestInfo {
     pub map_embed_url: String,
     #[serde(default)]
     pub accommodation_form_url: String,
+    /// On-site booking stays closed until an admin opens it.
+    #[serde(default)]
+    pub accommodation_open: bool,
+    #[serde(default)]
+    pub mess_open: bool,
+    #[serde(default)]
+    pub pronites_open: bool,
     #[serde(default)]
     pub instagram_links: Vec<String>,
     #[serde(default)]
@@ -71,6 +78,9 @@ pub struct FestInfoInput {
     pub sponsorship: Option<DepartmentContact>,
     pub publicity: Option<DepartmentContact>,
     pub accommodation_form_url: Option<String>,
+    pub accommodation_open: Option<bool>,
+    pub mess_open: Option<bool>,
+    pub pronites_open: Option<bool>,
     pub trailer_url: Option<String>,
     pub map_url: Option<String>,
     pub map_embed_url: Option<String>,

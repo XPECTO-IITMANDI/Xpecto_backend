@@ -2,11 +2,11 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 
-use crate::handlers::auth_handler;
+use crate::handlers::{auth_handler, pass_handler};
 use crate::middleware::auth::require_auth;
 use crate::middleware::AppState;
 use crate::middleware::rate_limit::{
-    auth_limiter, forgot_password_limiter, reset_password_limiter, signup_limiter,
+    auth_limiter, forgot_password_limiter, public_write_limiter, reset_password_limiter, signup_limiter,
 };
 
 pub fn routes(state: AppState) -> Router {
@@ -19,7 +19,8 @@ pub fn routes(state: AppState) -> Router {
         .with_state(state.clone());
     let protected = Router::new()
         .route("/me", get(auth_handler::me))
-        .route("/qrs/me", get(auth_handler::my_qrs))
+        .route("/check-ins/me", get(pass_handler::my_check_ins))
+        .route("/check-ins", post(pass_handler::scan).route_layer(middleware::from_fn(public_write_limiter)))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state);
     public.merge(protected)

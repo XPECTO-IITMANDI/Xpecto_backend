@@ -29,7 +29,7 @@ pub async fn get_workshops(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, crate::errors::AppError> {
     let svc = PublicService::new(state.db.clone());
-    let workshops = svc.get_workshops().await?;
+    let workshops = svc.get_workshops("workshop").await?;
     Ok(Json(serde_json::to_value(&workshops).map_err(|e| crate::errors::AppError::Internal(e.to_string()))?))
 }
 

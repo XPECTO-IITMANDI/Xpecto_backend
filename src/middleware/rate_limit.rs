@@ -13,6 +13,8 @@ use axum::{
 };
 use serde_json::json;
 
+use crate::middleware::auth::CurrentUser;
+
 #[derive(Clone)]
 pub struct RateLimiter {
     state: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
@@ -30,17 +32,21 @@ impl RateLimiter {
     }
 
     pub async fn middleware(self, req: Request, next: Next) -> Response {
-        let ip = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or("unknown")
-            .to_string();
+        // Signed-in users are counted by account, because a whole campus can share one address.
+        let client = match req.extensions().get::<CurrentUser>() {
+            Some(user) => format!("user:{}", user.id),
+            None => req
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("unknown")
+                .to_string(),
+        };
         let path = req.uri().path().to_string();
-        let key = format!("{}:{}", ip, path);
+        let key = format!("{}:{}", client, path);
         let now = Instant::now();
 
         let allowed = {

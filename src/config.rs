@@ -10,6 +10,9 @@ pub struct Config {
     pub jwt_secret: String,
     pub jwt_expires: i64,
     pub cors_origin: String,
+    /// Mark the login cookie Secure (HTTPS only). Turn off only for plain-HTTP LAN testing,
+    /// or browsers on other devices silently drop the cookie and every page asks to sign in again.
+    pub cookie_secure: bool,
     pub seed_on_start: bool,
     pub upload_dir: String,
     pub admin_email: Option<String>,
@@ -54,6 +57,10 @@ impl Config {
                 .trim()
                 .trim_end_matches('/')
                 .to_string(),
+            cookie_secure: env::var("COOKIE_SECURE")
+                .ok()
+                .and_then(|v| v.trim().parse::<bool>().ok())
+                .unwrap_or(true),
             seed_on_start: env::var("SEED_ON_START")
                 .ok()
                 .and_then(|v| v.parse::<bool>().ok())

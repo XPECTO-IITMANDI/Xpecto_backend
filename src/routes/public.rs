@@ -11,6 +11,7 @@ pub fn routes(state: AppState) -> Router {
         .route("/events", get(public_handler::get_events))
         .route("/events/{id}", get(public_handler::get_event))
         .route("/workshops", get(public_handler::get_workshops))
+        .route("/pronites", get(crate::handlers::pronite_handler::list))
         .route("/team", get(public_handler::get_team))
         .route("/sponsors", get(public_handler::get_sponsors))
         .route("/gallery", get(public_handler::get_gallery))

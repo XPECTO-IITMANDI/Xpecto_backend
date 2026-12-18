@@ -12,6 +12,7 @@ pub struct AppDatabase {
     pub users: Collection<Document>,
     pub events: Collection<Document>,
     pub workshops: Collection<Document>,
+    pub pronites: Collection<Document>,
     pub team_members: Collection<Document>,
     pub sponsors: Collection<Document>,
     pub gallery: Collection<Document>,
@@ -24,9 +25,10 @@ pub struct AppDatabase {
     pub registrations: Collection<Document>,
     pub event_registrations: Collection<Document>,
     pub workshop_registrations: Collection<Document>,
+    pub pronite_registrations: Collection<Document>,
     pub accommodation_registrations: Collection<Document>,
     pub transactions: Collection<Document>, // global transaction-ID guard
-    pub user_qrs: Collection<Document>,
+    pub check_ins: Collection<Document>, // one document per used event, stay or meal
     pub page_sections: Collection<Document>,
     pub notices: Collection<Document>,
 }
@@ -38,6 +40,7 @@ impl Clone for AppDatabase {
             users: self.users.clone(),
             events: self.events.clone(),
             workshops: self.workshops.clone(),
+            pronites: self.pronites.clone(),
             team_members: self.team_members.clone(),
             sponsors: self.sponsors.clone(),
             gallery: self.gallery.clone(),
@@ -50,9 +53,10 @@ impl Clone for AppDatabase {
             registrations: self.registrations.clone(),
             event_registrations: self.event_registrations.clone(),
             workshop_registrations: self.workshop_registrations.clone(),
+            pronite_registrations: self.pronite_registrations.clone(),
             accommodation_registrations: self.accommodation_registrations.clone(),
             transactions: self.transactions.clone(),
-            user_qrs: self.user_qrs.clone(),
+            check_ins: self.check_ins.clone(),
             page_sections: self.page_sections.clone(),
             notices: self.notices.clone(),
         }
@@ -72,6 +76,7 @@ impl AppDatabase {
             users: db.collection("users"),
             events: db.collection("events"),
             workshops: db.collection("workshops"),
+            pronites: db.collection("pronites"),
             team_members: db.collection("team_members"),
             sponsors: db.collection("sponsors"),
             gallery: db.collection("gallery"),
@@ -84,9 +89,10 @@ impl AppDatabase {
             registrations: db.collection("registrations"),
             event_registrations: db.collection("event_registrations"),
             workshop_registrations: db.collection("workshop_registrations"),
+            pronite_registrations: db.collection("pronite_registrations"),
             accommodation_registrations: db.collection("accommodation_registrations"),
             transactions: db.collection("transactions"),
-            user_qrs: db.collection("user_qrs"),
+            check_ins: db.collection("check_ins"),
             page_sections: db.collection("page_sections"),
             notices: db.collection("notices"),
         };
@@ -123,15 +129,12 @@ impl AppDatabase {
         self.admins
             .create_index(unique_idx(doc! { "email": 1 }), None)
             .await?;
-        self.user_qrs.create_index(idx(doc! { "user_id": 1, "kind": 1 }), None).await?;
+        self.check_ins.create_index(unique_idx(doc! { "key": 1 }), None).await?;
+        self.check_ins.create_index(idx(doc! { "user_id": 1 }), None).await?;
+        self.check_ins.create_index(idx(doc! { "station": 1, "created_at": -1 }), None).await?;
         self.notices.create_index(idx(doc! { "priority": -1, "created_at": -1 }), None).await?;
         self.ambassadors
             .create_index(unique_idx(doc! { "email": 1 }), None)
-            .await?;
-
-        // Registrations indexes.
-        self.registrations
-            .create_index(unique_idx(doc! { "transaction_id": 1 }), None)
             .await?;
 
         // One registration per user per target (event/workshop).
@@ -152,21 +155,36 @@ impl AppDatabase {
             )
             .await?;
 
-        // One mess registration per user per mess option.
-        self.registrations
+        // One active (pending/approved) mess registration per user; a rejected one can be redone.
+        // The two older indexes covered every status, so they blocked a second attempt.
+        // Transaction IDs are guarded by the `transactions` collection below.
+        // Errors (index/collection missing) are fine.
+        let _ = self.registrations.drop_index("user_id_1_mess_option_1", None).await;
+        let _ = self.registrations.drop_index("transaction_id_1", None).await;
+        // Not fatal: older data may hold two active registrations for one user, and the
+        // service checks for an active one as well.
+        if let Err(e) = self
+            .registrations
             .create_index(
                 IndexModel::builder()
-                    .keys(doc! { "user_id": 1, "mess_option": 1 })
+                    .keys(doc! { "user_id": 1, "kind": 1 })
                     .options(
                         IndexOptions::builder()
+                            .name("user_mess_active_unique".to_string())
                             .unique(true)
-                            .partial_filter_expression(doc! { "kind": "mess" })
+                            .partial_filter_expression(doc! {
+                                "kind": "mess",
+                                "status": { "$in": ["pending", "approved"] }
+                            })
                             .build(),
                     )
                     .build(),
                 None,
             )
-            .await?;
+            .await
+        {
+            error!("one-active-mess-registration index not created: {e}");
+        }
 
         self.registrations
             .create_index(idx(doc! { "status": 1 }), None)
@@ -183,9 +201,9 @@ impl AppDatabase {
             .create_index(unique_idx(doc! { "transaction_id": 1 }), None)
             .await?;
 
-        // One active (pending/approved) registration per user per event/workshop;
+        // One active (pending/approved) registration per user per event/workshop/pronite;
         // a rejected one can be redone, same as accommodation.
-        for c in [&self.event_registrations, &self.workshop_registrations] {
+        for c in [&self.event_registrations, &self.workshop_registrations, &self.pronite_registrations] {
             // Migration: the old index was unique on (user_id, target_id) for ALL statuses,
             // which blocked re-submitting after a rejection. Same keys with different options
             // can't coexist, so drop it first. Errors (index/collection missing) are fine.
@@ -230,6 +248,7 @@ impl AppDatabase {
         for c in [
             &self.event_registrations,
             &self.workshop_registrations,
+            &self.pronite_registrations,
             &self.accommodation_registrations,
         ] {
             c.create_index(idx(doc! { "status": 1 }), None).await?;
@@ -343,16 +362,25 @@ impl AppDatabase {
         match kind {
             "event" => &self.event_registrations,
             "accommodation" => &self.accommodation_registrations,
+            "pronite" => &self.pronite_registrations,
             "mess" => &self.registrations,
             _ => &self.workshop_registrations,
         }
     }
 
+    /// Where the items with a limited number of seats live: pronites or workshops.
+    pub fn seated_coll(&self, kind: &str) -> &Collection<Document> {
+        match kind {
+            "pronite" => &self.pronites,
+            _ => &self.workshops,
+        }
+    }
+
     pub fn collection_names() -> Vec<&'static str> {
         vec![
-            "users", "events", "workshops", "team_members", "sponsors",
+            "users", "events", "workshops", "pronites", "team_members", "sponsors",
             "mess_options", "fest_info", "payment_info", "admins", "ambassadors", "registrations",
-            "event_registrations", "workshop_registrations", "accommodation_registrations", "transactions",
+            "event_registrations", "workshop_registrations", "pronite_registrations", "accommodation_registrations", "transactions",
         ]
     }
 }

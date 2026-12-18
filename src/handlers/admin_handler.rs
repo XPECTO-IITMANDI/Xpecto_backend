@@ -123,7 +123,7 @@ pub async fn admin_workshop_create(
     let svc = PublicService::new(state.db.clone());
     let input: crate::models::workshop::WorkshopInput = serde_json::from_value(body)
         .map_err(|e| crate::errors::AppError::Validation(e.to_string()))?;
-    let item = svc.create_workshop(input).await?;
+    let item = svc.create_workshop("workshop", input).await?;
     Ok(Json(json!({ "workshop": item })))
 }
 
@@ -137,7 +137,7 @@ pub async fn admin_workshop_update(
     let svc = PublicService::new(state.db.clone());
     let input: crate::models::workshop::WorkshopInput = serde_json::from_value(body)
         .map_err(|e| crate::errors::AppError::Validation(e.to_string()))?;
-    let item = svc.update_workshop(&id, input).await?;
+    let item = svc.update_workshop("workshop", &id, input).await?;
     Ok(Json(json!({ "workshop": item })))
 }
 
@@ -148,7 +148,7 @@ pub async fn admin_workshop_delete(
 ) -> Result<impl IntoResponse, crate::errors::AppError> {
     require(&_current_user)?;
     let svc = PublicService::new(state.db.clone());
-    svc.delete_workshop(&id).await?;
+    svc.delete_workshop("workshop", &id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -409,6 +409,66 @@ pub async fn admin_create_registrations (
     })))
 }
 
+/// Finds an account by email, ignoring capitals (accounts keep the capitals they signed up with).
+async fn user_by_email(state: &AppState, email: &str) -> Result<mongodb::bson::Document, AppError> {
+    let email = email.trim();
+    let escaped: String = email.chars().flat_map(|c| {
+        let special = "\\.^$|?*+()[]{}".contains(c);
+        special.then_some('\\').into_iter().chain(std::iter::once(c))
+    }).collect();
+    let filter = doc! { "$or": [
+        { "email": email },
+        { "email": { "$regex": format!("^{escaped}$"), "$options": "i" } },
+    ] };
+    state.db.users.find_one(filter, None).await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .ok_or_else(|| AppError::Validation("No user account exists with this email. Ask them to sign up first.".into()))
+}
+
+/// Assigns a mess to a participant: approved straight away, no payment proof.
+pub async fn admin_assign_mess(
+    State(state): State<AppState>,
+    Extension(current_user): Extension<CurrentUser>,
+    axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+) -> Result<impl IntoResponse, AppError> {
+    require(&current_user)?;
+    let email = body.get("participantEmail").and_then(|v| v.as_str()).unwrap_or("");
+    let option_id = body.get("messOption").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if email.trim().is_empty() || option_id.is_empty() {
+        return Err(AppError::Validation("Enter the participant's email and choose a mess.".into()));
+    }
+    let user = user_by_email(&state, email).await?;
+    let user_id = user.get_object_id("_id").map_err(|e| AppError::Internal(e.to_string()))?;
+    let option = state.db.mess_options
+        .find_one(crate::services::public_service::mess_id_filter(option_id), None).await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .ok_or_else(|| AppError::Validation("Unknown mess option.".into()))?;
+    // Store the option's own id, as participant registrations do, so check-in QRs match it.
+    let stored_id = match option.get("_id") {
+        Some(mongodb::bson::Bson::ObjectId(id)) => id.to_hex(),
+        Some(mongodb::bson::Bson::String(id)) => id.clone(),
+        _ => option_id.to_string(),
+    };
+    let name = option.get_str("name").unwrap_or("").to_string();
+    let reg = RegistrationService::new(state.db.clone())
+        .admin_create_mess_registration(&user_id, &stored_id, &name).await?;
+    Ok(Json(json!({
+        "registration": reg,
+        "participantName": user.get_str("name").unwrap_or(""),
+        "participantEmail": user.get_str("email").unwrap_or(""),
+    })))
+}
+
+/// Every account, with its registrations and check-in count.
+pub async fn admin_participants(
+    State(state): State<AppState>,
+    Extension(current_user): Extension<CurrentUser>,
+) -> Result<impl IntoResponse, AppError> {
+    require(&current_user)?;
+    let participants = RegistrationService::new(state.db.clone()).participants().await?;
+    Ok(Json(json!({ "participants": participants })))
+}
+
 pub async fn admin_decide_registration(
     State(state): State<AppState>,
     Extension(_current_user): Extension<CurrentUser>,
@@ -435,19 +495,6 @@ pub async fn admin_decide_registration(
     });
     let value = serde_json::json!({ "registration": reg });
     Ok(Json(value))
-}
-
-/// Desk verification: GET /admin/registrations/{id}/verify
-/// Admin-only. Returns the live registration; `valid` is true only when it is approved.
-pub async fn admin_verify_registration(
-    State(state): State<AppState>,
-    Extension(current_user): Extension<CurrentUser>,
-    Path(id): Path<String>,
-) -> Result<impl IntoResponse, crate::errors::AppError> {
-    require(&current_user)?;
-    let svc = RegistrationService::new(state.db.clone());
-    let reg = svc.verify_registration(&id).await?;
-    Ok(Json(json!({ "valid": reg.status == "approved", "registration": reg })))
 }
 
 pub async fn admin_export_csv(
@@ -521,104 +568,6 @@ pub async fn admin_remove_admin(
     ).await;
     let value = serde_json::json!({ "ok": true });
     Ok(Json(value))
-}
-
-// --- assigned user QRs ---
-
-pub async fn admin_list_qrs(
-    State(state): State<AppState>,
-    Extension(_current_user): Extension<CurrentUser>,
-) -> Result<Json<serde_json::Value>, crate::errors::AppError> {
-    require(&_current_user)?;
-    let mut cursor = state.db.user_qrs.find(mongodb::bson::doc! {}, None).await
-        .map_err(|e| crate::errors::AppError::Internal(e.to_string()))?;
-    let mut qrs = Vec::new();
-    while cursor.advance().await.map_err(|e| crate::errors::AppError::Internal(e.to_string()))? {
-        let d = cursor.deserialize_current().map_err(|e| crate::errors::AppError::Internal(e.to_string()))?;
-        let user_id = d.get_object_id("user_id").ok();
-        let mut email = String::new();
-        if let Some(uid) = user_id {
-            if let Ok(Some(u)) = state.db.users.find_one(mongodb::bson::doc! { "_id": uid }, None).await {
-                email = u.get_str("email").unwrap_or("").to_string();
-            }
-        }
-        qrs.push(json!({
-            "id": d.get_object_id("_id").ok().map(|v| v.to_hex()).unwrap_or_default(),
-            "email": email,
-            "kind": d.get_str("kind").unwrap_or("event"),
-            "label": d.get_str("label").unwrap_or(""),
-            "qrUrl": d.get_str("qr_url").unwrap_or(""),
-        }));
-    }
-    Ok(Json(json!({ "qrs": qrs })))
-}
-
-pub async fn admin_add_qr(
-    State(state): State<AppState>,
-    Extension(_current_user): Extension<CurrentUser>,
-    axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
-) -> Result<impl IntoResponse, crate::errors::AppError> {
-    require(&_current_user)?;
-    let email = body.get("email").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
-    let label = body.get("label").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if email.is_empty() || !["mess", "event"].contains(&kind.as_str()) || label.is_empty() {
-        return Err(AppError::Validation("Email, kind and label are required.".into()));
-    }
-    let user = state.db.users.find_one(mongodb::bson::doc! { "email": &email }, None).await
-        .map_err(|e| AppError::Internal(e.to_string()))?
-        .ok_or_else(|| AppError::Validation("No account exists with that email.".into()))?;
-    let user_id = user.get_object_id("_id").map_err(|e| AppError::Internal(e.to_string()))?;
-    let mut registration_id: Option<ObjectId> = None;
-    for collection in [
-        &state.db.event_registrations,
-        &state.db.workshop_registrations,
-        &state.db.accommodation_registrations,
-        &state.db.registrations,
-    ] {
-        let doc = collection.find_one(
-            doc! {
-                "user_id": user_id,
-                "status": "approved",
-                "kind": kind.clone(),
-                "$or": [
-                    { "target_name": &label },
-                    { "mess_name": &label },
-                ]
-            },
-            None,
-        ).await.map_err(|e| AppError::Internal(e.to_string()))?;
-        if let Some(doc) = doc {
-            registration_id = doc.get_object_id("_id").ok();
-            break;
-        }
-    }
-    let registration_id = registration_id
-        .ok_or_else(|| AppError::Validation("No approved matching event or mess registration exists for this user.".into()))?;
-    let qr_url = crate::services::registration_service::generate_qr_url(&registration_id.to_hex());
-    let now = crate::database::now();
-    let result = state.db.user_qrs.insert_one(mongodb::bson::doc! {
-        "user_id": user_id,
-        "kind": kind.clone(),
-        "label": label.clone(),
-        "qr_url": qr_url.clone(),
-        "created_at": now,
-        "updated_at": now,
-    }, None).await.map_err(|e| AppError::Internal(e.to_string()))?;
-    let id = result.inserted_id.as_object_id().unwrap_or_default();
-    Ok(Json(json!({ "qr": { "id": id.to_hex(), "email": email, "kind": kind, "label": label, "qrUrl": qr_url } })))
-}
-
-pub async fn admin_remove_qr(
-    State(state): State<AppState>,
-    Extension(_current_user): Extension<CurrentUser>,
-    Path(id): Path<String>,
-) -> Result<impl IntoResponse, crate::errors::AppError> {
-    require(&_current_user)?;
-    let oid = oid_from_hex(&id).map_err(|e| AppError::Validation(e.to_string()))?;
-    state.db.user_qrs.delete_one(mongodb::bson::doc! { "_id": oid }, None).await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 // --- notices ---
