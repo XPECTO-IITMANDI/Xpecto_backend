@@ -8,11 +8,11 @@ use serde_json::json;
 use validator::Validate;
 
 use crate::config::Config;
-use crate::database::{oid_from_hex, AppDatabase};
+use crate::database::oid_from_hex;
 use crate::errors::AppError;
 use crate::handlers::registration_handler::read_parts;
 use crate::middleware::AppState;
-use crate::middleware::auth::{require_auth, CurrentUser};
+use crate::middleware::auth::CurrentUser;
 use crate::services::auth_service::AuthService;
 use crate::models::user::{
     ForgotPasswordInput, LoginInput, ResetPasswordInput, SignupInput,
@@ -65,7 +65,7 @@ pub async fn set_photo(
     mut form: Multipart,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let photo = read_parts(&mut form, "photo").await?.1.ok_or_else(no_photo)?;
-    let user_id = oid_from_hex(&user.id).map_err(|e| AppError::Internal(e.to_string()))?;
+    let user_id = oid_from_hex(&user.id)?;
     let photo_url = AuthService::new(state.db, Config::from_env()?).set_photo(&user_id, &photo).await?;
     Ok(Json(json!({ "photoUrl": photo_url })))
 }

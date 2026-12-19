@@ -24,14 +24,12 @@ fn image_extension(bytes: &[u8]) -> Option<&'static str> {
 
 pub struct UploadService {
     pub upload_dir: String,
-    pub base_url: String,
 }
 
 impl UploadService {
     pub fn new(config: &Config) -> Self {
         Self {
             upload_dir: config.upload_dir.clone(),
-            base_url: config.cors_origin.clone(),
         }
     }
 

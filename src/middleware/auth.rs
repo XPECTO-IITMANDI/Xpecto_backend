@@ -1,15 +1,13 @@
 use axum::{
     extract::{Request, State},
-    http::header::{COOKIE, SET_COOKIE},
+    http::header::COOKIE,
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-use tracing::warn;
 
 use crate::config::Config;
-use crate::database::AppDatabase;
-use crate::errors::{AppError, AppResult};
+use crate::errors::AppError;
 
 /// Claims embedded in the JWT.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]

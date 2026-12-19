@@ -1,9 +1,9 @@
-use bson::{oid::ObjectId, DateTime};
+use bson::{doc, oid::ObjectId, DateTime, Document};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{deserialize_dt, serialize_dt, serialize_oid};
+use crate::models::{deserialize_dt, iso, serialize_dt, serialize_oid};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Registration {
     #[serde(default, rename(serialize = "id", deserialize = "_id"), serialize_with = "serialize_oid")]
@@ -95,7 +95,68 @@ pub struct UserRegView {
     pub college: String,
 }
 
+/// What a participant paid, and the proof of it.
+pub struct Payment {
+    pub transaction_id: String,
+    pub method: String,
+    pub screenshot_url: String,
+    pub amount: i64,
+}
+
 impl Registration {
+    /// Made by a participant: waits for an admin to check the payment.
+    pub fn pending(kind: &str, user_id: &ObjectId, payment: Payment) -> Self {
+        let now = Some(DateTime::now());
+        Self {
+            kind: kind.into(),
+            user_id: *user_id,
+            status: "pending".into(),
+            transaction_id: payment.transaction_id,
+            screenshot_url: payment.screenshot_url,
+            payment_method: payment.method,
+            amount: payment.amount,
+            created_at: now,
+            updated_at: now,
+            ..Self::default()
+        }
+    }
+
+    /// Made by an admin: no payment, approved straight away.
+    pub fn approved(kind: &str, user_id: &ObjectId) -> Self {
+        let now = Some(DateTime::now());
+        Self { kind: kind.into(), user_id: *user_id, status: "approved".into(), created_at: now, updated_at: now, ..Self::default() }
+    }
+
+    /// What is stored in the database: the shared fields, then the ones this kind uses.
+    pub fn document(&self) -> Document {
+        let mut document = doc! {
+            "kind": &self.kind,
+            "user_id": self.user_id,
+            "status": &self.status,
+            "transaction_id": &self.transaction_id,
+            "screenshot_url": &self.screenshot_url,
+            "payment_method": &self.payment_method,
+            "amount": self.amount,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        };
+        document.extend(match self.kind.as_str() {
+            "mess" => doc! { "mess_option": &self.mess_option, "mess_name": &self.mess_name },
+            "accommodation" => doc! {
+                "target_name": &self.target_name,
+                "visit_days": self.visit_days,
+                "competition_names": &self.competition_names,
+            },
+            _ => doc! {
+                "target_id": self.target_id,
+                "target_name": &self.target_name,
+                "team_name": &self.team_name,
+                "team_members": self.team_members.iter().map(|m| doc! { "name": &m.name }).collect::<Vec<_>>(),
+            },
+        });
+        document
+    }
+
     pub fn view(&self, user: Option<&crate::models::user::User>) -> RegistrationView {
         RegistrationView {
             id: self.id.as_ref().map(|o| o.to_hex()).unwrap_or_default(),
@@ -110,10 +171,7 @@ impl Registration {
             amount: self.amount,
             team_name: self.team_name.clone(),
             team_members: self.team_members.clone(),
-            created_at: self
-                .created_at
-                .map(|d| d.to_rfc3339_string())
-                .unwrap_or_default(),
+            created_at: self.created_at.map(iso).unwrap_or_default(),
             rejection_reason: self.rejection_reason.clone(),
             visit_days: self.visit_days,
             competition_names: self.competition_names.clone(),

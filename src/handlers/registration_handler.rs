@@ -3,7 +3,8 @@ use axum::response::Json;
 use serde_json::json;
 
 use crate::middleware::AppState;
-use crate::middleware::auth::{CurrentUser, require_auth};
+use crate::middleware::auth::CurrentUser;
+use crate::models::registration::{Payment, TeamMemberReg};
 use crate::services::registration_service::{whole_number, RegistrationService};
 use crate::database::oid_from_hex;
 use crate::errors::{AppError, AppResult};
@@ -12,22 +13,16 @@ use crate::errors::{AppError, AppResult};
 pub(crate) async fn read_parts(mp: &mut Multipart, file_field: &str) -> AppResult<(std::collections::HashMap<String, String>, Option<Vec<u8>>)> {
     let mut texts = std::collections::HashMap::new();
     let mut file = None;
-    while let Some(field) = mp.next_field().await.map_err(|e| AppError::Internal(e.to_string()))? {
+    while let Some(field) = mp.next_field().await? {
         let name = field.name().unwrap_or("").to_string();
         if name == file_field {
-            let bytes = field.bytes().await.map_err(|e| AppError::Internal(e.to_string()))?.to_vec();
+            let bytes = field.bytes().await?.to_vec();
             file = Some(bytes);
         } else {
-            texts.insert(name, field.text().await.map_err(|e| AppError::Internal(e.to_string()))?);
+            texts.insert(name, field.text().await?);
         }
     }
     Ok((texts, file))
-}
-
-struct Payment {
-    transaction_id: String,
-    method: String,
-    screenshot_url: String,
 }
 
 /// Validates the payment fields and stores the proof. Free items need neither; they get a
@@ -42,6 +37,7 @@ async fn take_payment(
             transaction_id: format!("FREE-{}", mongodb::bson::oid::ObjectId::new().to_hex()),
             method: String::new(),
             screenshot_url: String::new(),
+            amount,
         });
     }
     let method = texts.get("paymentMethod").map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).unwrap_or_else(|| "upi".to_string());
@@ -55,7 +51,7 @@ async fn take_payment(
     let bytes = file.ok_or_else(|| AppError::Validation("screenshot is required".into()))?;
     let uploads = crate::services::upload_service::UploadService::new(&crate::config::Config::from_env()?);
     let screenshot_url = uploads.save_uploaded_file(&bytes).await?;
-    Ok(Payment { transaction_id, method, screenshot_url })
+    Ok(Payment { transaction_id, method, screenshot_url, amount })
 }
 
 fn required(texts: &std::collections::HashMap<String, String>, key: &str) -> AppResult<String> {
@@ -72,7 +68,7 @@ pub async fn create_registration(
     let target_id = oid_from_hex(&required(&texts, "targetId")?).map_err(|_| AppError::Validation("Invalid targetId".into()))?;
     let user_id = oid_from_hex(&current_user.id).map_err(|_| AppError::Validation("Invalid user id".into()))?;
     let team_name = texts.get("teamName").cloned().unwrap_or_default();
-    let team_members: Vec<crate::models::registration::TeamMemberReg> = texts
+    let team_members: Vec<TeamMemberReg> = texts
         .get("teamMembers")
         .and_then(|v| serde_json::from_str(v).ok())
         .unwrap_or_default();
@@ -87,9 +83,7 @@ pub async fn create_registration(
         }));
     }
     let payment = take_payment(&texts, file, target.amount).await?;
-    let reg = svc.create_event_registration(
-        &user_id, &kind, &target_id, &target.name, &payment.transaction_id, &payment.screenshot_url, target.amount, Some(team_name), team_members, &payment.method,
-    ).await?;
+    let reg = svc.create_event_registration(&user_id, &kind, &target_id, &target.name, Some(team_name), team_members, payment).await?;
 
     Ok(Json(json!({ "registration": reg })))
 }
@@ -118,13 +112,13 @@ pub async fn create_mess_registration(
     svc.ensure_no_active_mess(&user_id).await?;
     let option = state.db.mess_options.find_one(
         crate::services::public_service::mess_id_filter(&mess_option), None
-    ).await.map_err(|e| AppError::Internal(e.to_string()))?
+    ).await?
         .ok_or_else(|| AppError::Validation("Unknown mess option.".into()))?;
     let amount = whole_number(&option, "price")?;
     let name = option.get_str("name").unwrap_or("").to_string();
 
     let payment = take_payment(&texts, file, amount).await?;
-    let reg = svc.create_mess_registration(&user_id, &mess_option, &name, &payment.transaction_id, &payment.screenshot_url, amount, &payment.method).await?;
+    let reg = svc.create_mess_registration(&user_id, &mess_option, &name, payment).await?;
 
     Ok(Json(json!({ "registration": reg })))
 }
@@ -178,9 +172,7 @@ pub async fn create_accommodation_registration(
     svc.ensure_open("accommodationOpen").await?;
     svc.ensure_no_active_stay(&user_id).await?;
     let payment = take_payment(&texts, file, visit_days * RegistrationService::accommodation_price_per_day()).await?;
-    let reg = svc
-        .create_accommodation_registration(&user_id, visit_days, competitions, &payment.method, &payment.transaction_id, &payment.screenshot_url)
-        .await?;
+    let reg = svc.create_accommodation_registration(&user_id, visit_days, competitions, payment).await?;
     Ok(Json(json!({ "registration": reg })))
 }
 

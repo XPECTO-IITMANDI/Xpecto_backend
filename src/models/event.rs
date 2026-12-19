@@ -91,10 +91,3 @@ pub struct EventInput {
     pub registration_open: Option<bool>,
     pub contact: Option<Contact>,
 }
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PrizeInput {
-    pub position: String,
-    pub amount: i64,
-}

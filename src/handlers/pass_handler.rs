@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::database::oid_from_hex;
-use crate::errors::{AppError, AppResult};
+use crate::errors::AppResult;
 use crate::middleware::auth::CurrentUser;
 use crate::middleware::AppState;
 use crate::services::pass_service::PassService;
@@ -42,13 +42,13 @@ pub async fn scan(
     Extension(user): Extension<CurrentUser>,
     Json(input): Json<ScanInput>,
 ) -> AppResult<Json<Value>> {
-    let user_id = oid_from_hex(&user.id).map_err(|e| AppError::Internal(e.to_string()))?;
+    let user_id = oid_from_hex(&user.id)?;
     let secret = Config::from_env()?.jwt_secret;
     Ok(Json(PassService::new(state.db).scan(&user_id, &input.code, &secret).await?))
 }
 
 pub async fn my_check_ins(State(state): State<AppState>, Extension(user): Extension<CurrentUser>) -> AppResult<Json<Value>> {
-    let user_id = oid_from_hex(&user.id).map_err(|e| AppError::Internal(e.to_string()))?;
+    let user_id = oid_from_hex(&user.id)?;
     Ok(Json(PassService::new(state.db).my_check_ins(&user_id).await?))
 }
 

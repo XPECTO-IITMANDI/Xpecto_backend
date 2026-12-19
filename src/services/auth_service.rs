@@ -6,7 +6,7 @@ use rand::Rng;
 use tracing::info;
 
 use crate::config::Config;
-use crate::database::{oid_from_hex, AppDatabase};
+use crate::database::AppDatabase;
 use crate::errors::{AppError, AppResult};
 use crate::models::user::{
     ForgotPasswordInput, LoginInput, ResetPasswordInput, SignupInput, User, UserView,
@@ -50,12 +50,7 @@ impl AuthService {
     /// Creates an account. `photo` is the image file that organisers recognise the person by.
     pub async fn signup(&self, input: SignupInput, photo: &[u8]) -> AppResult<(UserView, String)> {
         // Check existing email.
-        let exists = self
-            .db
-            .users
-            .count_documents(doc! { "email": &input.email }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let exists = self.db.users.count_documents(doc! { "email": &input.email }, None).await?;
         if exists > 0 {
             return Err(AppError::Validation("Email already registered.".into()));
         }
@@ -86,15 +81,10 @@ impl AuthService {
             "updated_at": now,
         };
 
-        let result = self
-            .db
-            .users
-            .insert_one(doc, None)
-            .await
-            .map_err(|e| {
-                uploads.remove_uploaded_file(&photo_url);
-                AppError::Internal(e.to_string())
-            })?;
+        let result = self.db.users.insert_one(doc, None).await.map_err(|e| {
+            uploads.remove_uploaded_file(&photo_url);
+            AppError::Internal(e.to_string())
+        })?;
 
         let id = result.inserted_id.as_object_id().unwrap_or_default();
 
@@ -123,9 +113,7 @@ impl AuthService {
         let uploads = UploadService::new(&self.config);
         let photo_url = uploads.save_uploaded_file(photo).await?;
         // Returns the document as it was before the update, which names the old photo.
-        let before = self
-            .db
-            .users
+        let before = self.db.users
             .find_one_and_update(
                 doc! { "_id": user_id },
                 doc! { "$set": { "photo_url": &photo_url, "updated_at": crate::database::now() } },
@@ -147,12 +135,7 @@ impl AuthService {
     }
 
     pub async fn login(&self, input: LoginInput) -> AppResult<(UserView, String)> {
-        let doc = self
-            .db
-            .users
-            .find_one(doc! { "email": &input.email }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let doc = self.db.users.find_one(doc! { "email": &input.email }, None).await?;
 
         let doc = doc.ok_or_else(|| AppError::Unauthenticated("Wrong email or password.".into()))?;
 
@@ -169,19 +152,10 @@ impl AuthService {
 
         // Also check db.admins to ensure anyone listed as admin gets the admin role.
         if role != "admin" {
-            let admin_count = self
-                .db
-                .admins
-                .count_documents(doc! { "email": &input.email }, None)
-                .await
-                .unwrap_or(0);
+            let admin_count = self.db.admins.count_documents(doc! { "email": &input.email }, None).await.unwrap_or(0);
             if admin_count > 0 {
                 role = "admin".to_string();
-                let _ = self
-                    .db
-                    .users
-                    .update_one(doc! { "_id": id }, doc! { "$set": { "role": "admin" } }, None)
-                    .await;
+                let _ = self.db.users.update_one(doc! { "_id": id }, doc! { "$set": { "role": "admin" } }, None).await;
             }
         }
 
@@ -217,18 +191,12 @@ impl AuthService {
     ) -> AppResult<UserView> {
         let password_hash = hash_password(password)?;
         let now = crate::database::now();
-        let existing = self
-            .db
-            .users
-            .find_one(doc! { "email": email }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let existing = self.db.users.find_one(doc! { "email": email }, None).await?;
 
         let user = match existing {
             Some(doc) => {
                 let id = doc.get_object_id("_id").unwrap_or_default();
-                self.db
-                    .users
+                self.db.users
                     .update_one(
                         doc! { "_id": id },
                         doc! {
@@ -243,8 +211,7 @@ impl AuthService {
                         },
                         None,
                     )
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                    .await?;
                 User {
                     id: Some(id),
                     name: name.to_string(),
@@ -272,12 +239,7 @@ impl AuthService {
                     "created_at": now,
                     "updated_at": now,
                 };
-                let result = self
-                    .db
-                    .users
-                    .insert_one(doc, None)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let result = self.db.users.insert_one(doc, None).await?;
                 let id = result.inserted_id.as_object_id().unwrap_or_default();
                 User {
                     id: Some(id),
@@ -297,42 +259,18 @@ impl AuthService {
         };
 
         // Ensure email exists in db.admins collection as well
-        let admin_exists = self
-            .db
-            .admins
-            .count_documents(doc! { "email": email }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let admin_exists = self.db.admins.count_documents(doc! { "email": email }, None).await?;
         if admin_exists == 0 {
-            self.db
-                .admins
-                .insert_one(doc! { "email": email, "created_at": now }, None)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
+            self.db.admins.insert_one(doc! { "email": email, "created_at": now }, None).await?;
         }
 
         info!("Admin provisioned successfully: {} (role=admin)", email);
         Ok(user.view())
     }
 
-    pub fn build_user_view(id: &ObjectId, name: &str, email: &str, phone: &str, college: &str, role: &str) -> UserView {
-        UserView {
-            id: id.to_hex(),
-            name: name.to_string(),
-            email: email.to_string(),
-            phone: phone.to_string(),
-            college: college.to_string(),
-            state: "".to_string(),
-            email_verified: true,
-            photo_url: String::new(),
-            role: role.to_string(),
-        }
-    }
-
     pub async fn forgot_password(&self, input: ForgotPasswordInput) -> AppResult<()> {
         let now = crate::database::now();
-        let mut doc = self.db.users.find_one(doc! { "email": &input.email }, None).await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut doc = self.db.users.find_one(doc! { "email": &input.email }, None).await?;
         let Some(mut doc) = doc.take() else {
             return Ok(()); // Do not disclose whether an account exists.
         };
@@ -350,14 +288,14 @@ impl AuthService {
                 "updated_at": now,
             } },
             None,
-        ).await.map_err(|e| AppError::Internal(e.to_string()))?;
+        ).await?;
         let name = doc.get_str("name").unwrap_or("XPECTO user").to_string();
         if let Err(error) = mailer_service::send_otp_email(&input.email, &name, &otp, "password-reset").await {
             self.db.users.update_one(
                 doc! { "email": &input.email, "reset_otp_hash": &otp_hash },
                 doc! { "$unset": { "reset_last_sent": "", "reset_otp_hash": "", "reset_otp_expires": "", "reset_otp_attempts": "" } },
                 None,
-            ).await.map_err(|e| AppError::Internal(e.to_string()))?;
+            ).await?;
             tracing::warn!("Password reset delivery failed: {}", error);
             return Err(AppError::Internal("Could not send the reset email. Please try again.".into()));
         }
@@ -369,8 +307,7 @@ impl AuthService {
             return Err(AppError::Validation("Use at least 8 characters.".into()));
         }
         let now = crate::database::now();
-        let doc = self.db.users.find_one(doc! { "email": &input.email }, None).await
-            .map_err(|e| AppError::Internal(e.to_string()))?
+        let doc = self.db.users.find_one(doc! { "email": &input.email }, None).await?
             .ok_or_else(|| AppError::NotFound("Account not found.".into()))?;
         if let Err(error) = verify_otp_guard(&doc, "reset", &input.otp, now) {
             if error.message() == "Invalid OTP." {
@@ -396,7 +333,7 @@ impl AuthService {
                 "reset_otp_expires": "",
             } },
             None,
-        ).await.map_err(|e| AppError::Internal(e.to_string()))?;
+        ).await?;
         Ok(())
     }
 
@@ -419,14 +356,6 @@ impl AuthService {
 
     pub fn set_token_cookie(&self, token: &str) -> http::header::HeaderValue {
         crate::services::auth_service::set_token_cookie(&self.config, token)
-    }
-
-    pub fn clear_token_cookie(&self) -> http::header::HeaderValue {
-        crate::services::auth_service::clear_token_cookie(&self.config)
-    }
-
-    pub fn default_admin_email() -> &'static str {
-        DEFAULT_ADMIN_EMAIL
     }
 }
 

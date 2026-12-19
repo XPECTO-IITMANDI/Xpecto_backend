@@ -8,7 +8,7 @@ use jsonwebtoken::{crypto, Algorithm, DecodingKey, EncodingKey};
 use mongodb::bson::{doc, oid::ObjectId, DateTime, Document};
 use serde_json::{json, Value};
 
-use crate::database::{now, AppDatabase};
+use crate::database::{find_all, now, AppDatabase};
 use crate::errors::{AppError, AppResult};
 use crate::services::registration_service::{generate_qr_url, is_duplicate_key, site_url, RegistrationService};
 use crate::services::public_service::mess_id_filter;
@@ -46,8 +46,7 @@ impl Station {
     /// prints stay valid for as long as JWT_SECRET does.
     fn code(&self, secret: &str) -> AppResult<String> {
         let payload = format!("{}.{}.{}", self.kind, self.meal.as_deref().unwrap_or(""), self.target);
-        let signature = crypto::sign(signed_message(&payload).as_bytes(), &EncodingKey::from_secret(secret.as_bytes()), Algorithm::HS256)
-            .map_err(internal)?;
+        let signature = crypto::sign(signed_message(&payload).as_bytes(), &EncodingKey::from_secret(secret.as_bytes()), Algorithm::HS256)?;
         Ok(format!("{signature}.{payload}"))
     }
 
@@ -102,10 +101,6 @@ fn check_in_key(registration: &ObjectId, user: &ObjectId, meal: Option<(&str, &s
     }
 }
 
-fn internal(e: impl std::fmt::Display) -> AppError {
-    AppError::Internal(e.to_string())
-}
-
 fn check_in_json(d: &Document, for_staff: bool) -> Value {
     let mut out = json!({
         "day": d.get_str("day").ok(),
@@ -134,12 +129,7 @@ impl PassService {
 
     async fn check_ins(&self, user_id: &ObjectId) -> AppResult<Vec<Document>> {
         let options = mongodb::options::FindOptions::builder().sort(doc! { "created_at": 1 }).build();
-        let mut cursor = self.db.check_ins.find(doc! { "user_id": user_id }, options).await.map_err(internal)?;
-        let mut out = Vec::new();
-        while cursor.advance().await.map_err(internal)? {
-            out.push(cursor.deserialize_current().map_err(internal)?);
-        }
-        Ok(out)
+        find_all(&self.db.check_ins, doc! { "user_id": user_id }, options).await
     }
 
     fn item_json(d: &Document, check_ins: &[Document], for_staff: bool) -> Value {
@@ -202,19 +192,13 @@ impl PassService {
             filter.insert("meal", meal);
             filter.insert("day", today.clone());
         }
-        let count = self.db.check_ins.count_documents(filter.clone(), None).await.map_err(internal)?;
+        let count = self.db.check_ins.count_documents(filter.clone(), None).await?;
         let options = mongodb::options::FindOptions::builder().sort(doc! { "created_at": -1 }).limit(10).build();
-        let mut cursor = self.db.check_ins.find(filter, options).await.map_err(internal)?;
-        let mut recent = Vec::new();
-        while cursor.advance().await.map_err(internal)? {
-            recent.push(cursor.deserialize_current().map_err(internal)?);
-        }
+        let recent = find_all(&self.db.check_ins, filter, options).await?;
         let ids: Vec<ObjectId> = recent.iter().filter_map(|c| c.get_object_id("user_id").ok()).collect();
         let mut names = HashMap::new();
-        let mut users = self.db.users.find(doc! { "_id": { "$in": ids } }, None).await.map_err(internal)?;
-        while users.advance().await.map_err(internal)? {
-            let user = users.deserialize_current().map_err(internal)?;
-            names.insert(user.get_object_id("_id").map_err(internal)?, user.get_str("name").unwrap_or("").to_string());
+        for user in find_all(&self.db.users, doc! { "_id": { "$in": ids } }, None).await? {
+            names.insert(user.get_object_id("_id")?, user.get_str("name").unwrap_or("").to_string());
         }
         let recent: Vec<Value> = recent.iter().map(|c| {
             let mut out = check_in_json(c, true);
@@ -239,7 +223,7 @@ impl PassService {
             "accommodation" => return Ok("Accommodation".into()),
             "mess" => (&self.db.mess_options, mess_id_filter(&station.target), "name"),
             kind => {
-                let filter = doc! { "_id": ObjectId::parse_str(&station.target).map_err(internal)? };
+                let filter = doc! { "_id": ObjectId::parse_str(&station.target)? };
                 match kind {
                     "event" => (&self.db.events, filter, "name"),
                     "workshop" => (&self.db.workshops, filter, "title"),
@@ -247,7 +231,7 @@ impl PassService {
                 }
             }
         };
-        let found = collection.find_one(filter, None).await.map_err(internal)?
+        let found = collection.find_one(filter, None).await?
             .ok_or_else(|| AppError::NotFound("This item no longer exists.".into()))?;
         Ok(found.get_str(field).unwrap_or("").to_string())
     }
@@ -284,15 +268,15 @@ impl PassService {
             // Emails are stored as typed at sign-up, so ignore case here.
             let any_case = mongodb::options::Collation::builder().locale("en").strength(mongodb::options::CollationStrength::Secondary).build();
             let options = mongodb::options::FindOneOptions::builder().collation(any_case).build();
-            let user = self.db.users.find_one(doc! { "email": raw }, options).await.map_err(internal)?
+            let user = self.db.users.find_one(doc! { "email": raw }, options).await?
                 .ok_or_else(not_found)?;
-            let docs = registrations.active_for_user(&user.get_object_id("_id").map_err(internal)?).await?;
+            let docs = registrations.active_for_user(&user.get_object_id("_id")?).await?;
             (Some(user), docs)
         } else {
             let id = ObjectId::parse_str(raw).map_err(|_| not_found())?;
             let found = registrations.find_registration(&id).await?.ok_or_else(not_found)?;
-            let owner = found.get_object_id("user_id").map_err(internal)?;
-            (self.db.users.find_one(doc! { "_id": owner }, None).await.map_err(internal)?, vec![found])
+            let owner = found.get_object_id("user_id")?;
+            (self.db.users.find_one(doc! { "_id": owner }, None).await?, vec![found])
         };
         let check_ins = match user.as_ref().and_then(|u| u.get_object_id("_id").ok()) {
             Some(id) => self.check_ins(&id).await?,
@@ -324,8 +308,8 @@ impl PassService {
         if registration.get_str("status") != Ok("approved") {
             return Err(AppError::Validation("Only an approved registration can be checked in.".into()));
         }
-        let id = registration.get_object_id("_id").map_err(internal)?;
-        let user_id = registration.get_object_id("user_id").map_err(internal)?;
+        let id = registration.get_object_id("_id")?;
+        let user_id = registration.get_object_id("user_id")?;
         let kind = registration.get_str("kind").unwrap_or("");
 
         let mut record = doc! {
@@ -340,7 +324,7 @@ impl PassService {
             let meal = meal.filter(|m| MEALS.contains(m))
                 .ok_or_else(|| AppError::Validation("Choose breakfast, lunch or dinner.".into()))?;
             let day = self.today().await?
-                .ok_or_else(|| internal("could not work out today's date"))?;
+                .ok_or_else(|| AppError::Internal("could not work out today's date".into()))?;
             record.insert("meal", meal);
             record.insert("day", &day);
             check_in_key(&id, &user_id, Some((&day, meal)))
@@ -353,9 +337,9 @@ impl PassService {
         let already_used = match self.db.check_ins.insert_one(&record, None).await {
             Ok(_) => false,
             Err(e) if is_duplicate_key(&e) => true,
-            Err(e) => return Err(internal(e)),
+            Err(e) => return Err(e.into()),
         };
-        let saved = self.db.check_ins.find_one(doc! { "key": &key }, None).await.map_err(internal)?
+        let saved = self.db.check_ins.find_one(doc! { "key": &key }, None).await?
             .ok_or_else(|| AppError::Conflict("This check-in was just undone. Try again.".into()))?;
         Ok(json!({ "alreadyUsed": already_used, "checkIn": check_in_json(&saved, for_staff) }))
     }
@@ -363,7 +347,7 @@ impl PassService {
     pub async fn undo_check_in(&self, id: &str) -> AppResult<()> {
         let missing = || AppError::NotFound("Check-in not found.".into());
         let id = ObjectId::parse_str(id).map_err(|_| missing())?;
-        let result = self.db.check_ins.delete_one(doc! { "_id": id }, None).await.map_err(internal)?;
+        let result = self.db.check_ins.delete_one(doc! { "_id": id }, None).await?;
         if result.deleted_count == 0 { return Err(missing()); }
         Ok(())
     }

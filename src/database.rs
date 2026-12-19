@@ -1,12 +1,15 @@
 use mongodb::{
     bson::{doc, Document},
-    options::{IndexOptions, UpdateOptions},
+    options::{FindOptions, IndexOptions},
     Client, Collection, IndexModel,
 };
+use serde::de::DeserializeOwned;
 use tracing::{error, info};
 
 use crate::config::Config;
+use crate::errors::AppResult;
 
+#[derive(Clone)]
 pub struct AppDatabase {
     pub client: Client,
     pub users: Collection<Document>,
@@ -32,37 +35,6 @@ pub struct AppDatabase {
     pub page_sections: Collection<Document>,
     pub notices: Collection<Document>,
     pub places: Collection<Document>, // campus buildings shown on the map
-}
-
-impl Clone for AppDatabase {
-    fn clone(&self) -> Self {
-        Self {
-            client: self.client.clone(),
-            users: self.users.clone(),
-            events: self.events.clone(),
-            workshops: self.workshops.clone(),
-            pronites: self.pronites.clone(),
-            team_members: self.team_members.clone(),
-            sponsors: self.sponsors.clone(),
-            gallery: self.gallery.clone(),
-            merchandise: self.merchandise.clone(),
-            mess_options: self.mess_options.clone(),
-            fest_info: self.fest_info.clone(),
-            payment_info: self.payment_info.clone(),
-            admins: self.admins.clone(),
-            ambassadors: self.ambassadors.clone(),
-            registrations: self.registrations.clone(),
-            event_registrations: self.event_registrations.clone(),
-            workshop_registrations: self.workshop_registrations.clone(),
-            pronite_registrations: self.pronite_registrations.clone(),
-            accommodation_registrations: self.accommodation_registrations.clone(),
-            transactions: self.transactions.clone(),
-            check_ins: self.check_ins.clone(),
-            page_sections: self.page_sections.clone(),
-            notices: self.notices.clone(),
-            places: self.places.clone(),
-        }
-    }
 }
 
 impl AppDatabase {
@@ -341,18 +313,34 @@ impl AppDatabase {
 
         Ok(())
     }
-
-    pub async fn health(&self) -> anyhow::Result<()> {
-        self.client
-            .database("admin")
-            .run_command(doc! {"ping": 1}, None)
-            .await?;
-        Ok(())
-    }
 }
 
-pub fn oid_from_hex(s: &str) -> anyhow::Result<bson::oid::ObjectId> {
-    Ok(bson::oid::ObjectId::parse_str(s)?)
+/// Every document that matches the filter.
+pub async fn find_all(
+    collection: &Collection<Document>,
+    filter: Document,
+    options: impl Into<Option<FindOptions>>,
+) -> AppResult<Vec<Document>> {
+    let mut cursor = collection.find(filter, options).await?;
+    let mut found = Vec::new();
+    while cursor.advance().await? {
+        found.push(cursor.deserialize_current()?);
+    }
+    Ok(found)
+}
+
+/// Like `find_all`, with each document read into a model.
+pub async fn find_all_as<T: DeserializeOwned>(
+    collection: &Collection<Document>,
+    filter: Document,
+    options: impl Into<Option<FindOptions>>,
+) -> AppResult<Vec<T>> {
+    let found = find_all(collection, filter, options).await?;
+    found.into_iter().map(|d| Ok(bson::from_document(d)?)).collect()
+}
+
+pub fn oid_from_hex(s: &str) -> Result<bson::oid::ObjectId, bson::oid::Error> {
+    bson::oid::ObjectId::parse_str(s)
 }
 
 pub fn now() -> bson::DateTime {
@@ -377,19 +365,5 @@ impl AppDatabase {
             "pronite" => &self.pronites,
             _ => &self.workshops,
         }
-    }
-
-    pub fn collection_names() -> Vec<&'static str> {
-        vec![
-            "users", "events", "workshops", "pronites", "team_members", "sponsors",
-            "mess_options", "fest_info", "payment_info", "admins", "ambassadors", "registrations",
-            "event_registrations", "workshop_registrations", "pronite_registrations", "accommodation_registrations", "transactions",
-        ]
-    }
-}
-
-impl Drop for AppDatabase {
-    fn drop(&mut self) {
-        // Client is internally reference-counted; nothing explicit to close.
     }
 }
