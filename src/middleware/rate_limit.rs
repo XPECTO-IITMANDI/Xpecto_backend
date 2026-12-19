@@ -84,13 +84,15 @@ static RESET_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::ne
 static SIGNUP_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 static PUBLIC_WRITE_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 
+// Sign-in and sign-up are counted per network address, and everyone on the campus Wi-Fi can share one,
+// so these allow for a crowd at the check-in desks.
 pub async fn auth_limiter(req: Request, next: Next) -> Response {
-    let limiter = AUTH_LIMITER.get_or_init(|| RateLimiter::new(10, Duration::from_secs(60)));
+    let limiter = AUTH_LIMITER.get_or_init(|| RateLimiter::new(100, Duration::from_secs(60)));
     limiter.clone().middleware(req, next).await
 }
 
 pub async fn signup_limiter(req: Request, next: Next) -> Response {
-    let limiter = SIGNUP_LIMITER.get_or_init(|| RateLimiter::new(5, Duration::from_secs(60 * 60)));
+    let limiter = SIGNUP_LIMITER.get_or_init(|| RateLimiter::new(500, Duration::from_secs(60 * 60)));
     limiter.clone().middleware(req, next).await
 }
 

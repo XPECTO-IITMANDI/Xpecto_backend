@@ -17,6 +17,9 @@ pub struct User {
     pub state: String,
     #[serde(default)]
     pub email_verified: bool,
+    /// Set by the user. Organisers use it to recognise them; empty until they add one.
+    #[serde(default, alias = "photo_url")]
+    pub photo_url: String,
     #[serde(alias = "password_hash")]
     pub password_hash: String,
     pub role: String,
@@ -80,6 +83,7 @@ pub struct UserView {
     pub college: String,
     pub state: String,
     pub email_verified: bool,
+    pub photo_url: String,
     pub role: String,
 }
 
@@ -93,6 +97,7 @@ impl User {
             college: self.college.clone(),
             state: self.state.clone(),
             email_verified: self.email_verified,
+            photo_url: self.photo_url.clone(),
             role: self.role.clone(),
         }
     }

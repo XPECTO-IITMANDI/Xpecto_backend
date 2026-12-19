@@ -43,7 +43,7 @@ impl UploadService {
             .ok_or_else(|| AppError::Validation("Only PNG, JPG or WEBP images are allowed.".into()))?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(AppError::TooLarge(
-                "Screenshot is too large. Use an image under 5 MB.".into(),
+                "Image is too large. Use one under 5 MB.".into(),
             ));
         }
 
@@ -62,11 +62,25 @@ impl UploadService {
         info!("saved upload: {}", path.display());
         Ok(format!("/uploads/{}", filename))
     }
+
+    /// Deletes a file saved by `save_uploaded_file`. A failure only leaves an unused file behind,
+    /// so it is logged rather than returned.
+    pub fn remove_uploaded_file(&self, url: &str) {
+        let Some(filename) = uploaded_filename(url) else { return };
+        if let Err(e) = std::fs::remove_file(Path::new(&self.upload_dir).join(filename)) {
+            error!("failed to remove upload {}: {}", filename, e);
+        }
+    }
+}
+
+/// The file name in an upload URL, or None if it could point outside the upload folder.
+fn uploaded_filename(url: &str) -> Option<&str> {
+    url.strip_prefix("/uploads/").filter(|name| !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\']))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::image_extension;
+    use super::{image_extension, uploaded_filename};
 
     #[test]
     fn images_are_recognised_by_content() {
@@ -76,5 +90,13 @@ mod tests {
         assert_eq!(image_extension(b"RIFF\x10\0\0\0WAVEfmt "), None);
         assert_eq!(image_extension(b"<html><script>alert(1)</script>"), None);
         assert_eq!(image_extension(b""), None);
+    }
+
+    #[test]
+    fn only_files_in_the_upload_folder_can_be_removed() {
+        assert_eq!(uploaded_filename("/uploads/a.jpg"), Some("a.jpg"));
+        for bad in ["", "/uploads/", "/uploads/..", "/uploads/../.env", "/uploads/a/b.jpg", "/uploads/..\\x", "https://example.com/a.jpg"] {
+            assert_eq!(uploaded_filename(bad), None, "{bad}");
+        }
     }
 }

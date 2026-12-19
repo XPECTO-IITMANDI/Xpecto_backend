@@ -12,6 +12,7 @@ use crate::models::user::{
     ForgotPasswordInput, LoginInput, ResetPasswordInput, SignupInput, User, UserView,
 };
 use crate::services::mailer_service;
+use crate::services::upload_service::UploadService;
 
 const TOKEN_COOKIE: &str = "xpecto_token";
 pub(crate) const DEFAULT_ADMIN_EMAIL: &str = "b25347@students.iitmandi.ac.in";
@@ -46,7 +47,8 @@ impl AuthService {
         Self { db, config }
     }
 
-    pub async fn signup(&self, input: SignupInput) -> AppResult<(UserView, String)> {
+    /// Creates an account. `photo` is the image file that organisers recognise the person by.
+    pub async fn signup(&self, input: SignupInput, photo: &[u8]) -> AppResult<(UserView, String)> {
         // Check existing email.
         let exists = self
             .db
@@ -59,6 +61,8 @@ impl AuthService {
         }
 
         let password_hash = hash_password(&input.password)?;
+        let uploads = UploadService::new(&self.config);
+        let photo_url = uploads.save_uploaded_file(photo).await?;
 
         // Public signups are ALWAYS regular users. Admins can ONLY be created through the backend.
         let role = "user";
@@ -69,6 +73,7 @@ impl AuthService {
             "phone": &input.phone,
             "college": &input.college,
             "state": &input.state,
+            "photo_url": &photo_url,
             "password_hash": &password_hash,
             "role": role,
             "email_verified": true,
@@ -86,7 +91,10 @@ impl AuthService {
             .users
             .insert_one(doc, None)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .map_err(|e| {
+                uploads.remove_uploaded_file(&photo_url);
+                AppError::Internal(e.to_string())
+            })?;
 
         let id = result.inserted_id.as_object_id().unwrap_or_default();
 
@@ -98,6 +106,7 @@ impl AuthService {
             college: input.college,
             state: input.state,
             email_verified: true,
+            photo_url,
             password_hash,
             role: role.to_string(),
             created_at: Some(now),
@@ -107,6 +116,34 @@ impl AuthService {
         info!("User registered: {} (role={})", user.email, user.role);
         let token = self.issue_token(&user)?;
         Ok((user.view(), token))
+    }
+
+    /// Saves the user's photo and deletes the one it replaces. Returns its URL.
+    pub async fn set_photo(&self, user_id: &ObjectId, photo: &[u8]) -> AppResult<String> {
+        let uploads = UploadService::new(&self.config);
+        let photo_url = uploads.save_uploaded_file(photo).await?;
+        // Returns the document as it was before the update, which names the old photo.
+        let before = self
+            .db
+            .users
+            .find_one_and_update(
+                doc! { "_id": user_id },
+                doc! { "$set": { "photo_url": &photo_url, "updated_at": crate::database::now() } },
+                None,
+            )
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))
+            .and_then(|found| found.ok_or_else(|| AppError::NotFound("Account not found.".into())));
+        match before {
+            Ok(user) => {
+                uploads.remove_uploaded_file(user.get_str("photo_url").unwrap_or(""));
+                Ok(photo_url)
+            }
+            Err(e) => {
+                uploads.remove_uploaded_file(&photo_url);
+                Err(e)
+            }
+        }
     }
 
     pub async fn login(&self, input: LoginInput) -> AppResult<(UserView, String)> {
@@ -156,6 +193,7 @@ impl AuthService {
             college: doc.get_str("college").unwrap_or("").to_string(),
             state: doc.get_str("state").unwrap_or("").to_string(),
             email_verified: doc.get_bool("email_verified").unwrap_or(true),
+            photo_url: doc.get_str("photo_url").unwrap_or("").to_string(),
             password_hash: password_hash.to_string(),
             role,
             created_at: doc.get_datetime("created_at").ok().map(|d| *d),
@@ -215,6 +253,7 @@ impl AuthService {
                     college: college.to_string(),
                     state: "".to_string(),
                     email_verified: true,
+                    photo_url: doc.get_str("photo_url").unwrap_or("").to_string(),
                     password_hash,
                     role: "admin".to_string(),
                     created_at: doc.get_datetime("created_at").ok().map(|d| *d),
@@ -248,6 +287,7 @@ impl AuthService {
                     college: college.to_string(),
                     state: "".to_string(),
                     email_verified: true,
+                    photo_url: String::new(),
                     password_hash,
                     role: "admin".to_string(),
                     created_at: Some(now),
@@ -284,6 +324,7 @@ impl AuthService {
             college: college.to_string(),
             state: "".to_string(),
             email_verified: true,
+            photo_url: String::new(),
             role: role.to_string(),
         }
     }

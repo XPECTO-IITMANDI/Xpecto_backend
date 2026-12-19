@@ -393,6 +393,7 @@ impl RegistrationService {
                 "phone": u.get_str("phone").unwrap_or(""),
                 "college": u.get_str("college").unwrap_or(""),
                 "state": u.get_str("state").unwrap_or(""),
+                "photoUrl": u.get_str("photo_url").unwrap_or(""),
                 "role": u.get_str("role").unwrap_or("participant"),
                 "createdAt": u.get_datetime("created_at").ok().map(|d| d.to_rfc3339_string()),
                 "registrations": regs.remove(&id).unwrap_or_default(),

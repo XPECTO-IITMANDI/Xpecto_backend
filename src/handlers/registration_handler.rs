@@ -8,13 +8,13 @@ use crate::services::registration_service::{whole_number, RegistrationService};
 use crate::database::oid_from_hex;
 use crate::errors::{AppError, AppResult};
 
-/// Read every multipart part once, in any order (text fields + the `screenshot` file).
-async fn read_parts(mp: &mut Multipart) -> AppResult<(std::collections::HashMap<String, String>, Option<Vec<u8>>)> {
+/// Read every multipart part once, in any order (text fields + the file sent as `file_field`).
+pub(crate) async fn read_parts(mp: &mut Multipart, file_field: &str) -> AppResult<(std::collections::HashMap<String, String>, Option<Vec<u8>>)> {
     let mut texts = std::collections::HashMap::new();
     let mut file = None;
     while let Some(field) = mp.next_field().await.map_err(|e| AppError::Internal(e.to_string()))? {
         let name = field.name().unwrap_or("").to_string();
-        if name == "screenshot" {
+        if name == file_field {
             let bytes = field.bytes().await.map_err(|e| AppError::Internal(e.to_string()))?.to_vec();
             file = Some(bytes);
         } else {
@@ -67,7 +67,7 @@ pub async fn create_registration(
     Extension(current_user): Extension<CurrentUser>,
     mut mp: Multipart,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let (texts, file) = read_parts(&mut mp).await?;
+    let (texts, file) = read_parts(&mut mp, "screenshot").await?;
     let kind = required(&texts, "kind")?;
     let target_id = oid_from_hex(&required(&texts, "targetId")?).map_err(|_| AppError::Validation("Invalid targetId".into()))?;
     let user_id = oid_from_hex(&current_user.id).map_err(|_| AppError::Validation("Invalid user id".into()))?;
@@ -109,7 +109,7 @@ pub async fn create_mess_registration(
     Extension(current_user): Extension<CurrentUser>,
     mut mp: Multipart,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let (texts, file) = read_parts(&mut mp).await?;
+    let (texts, file) = read_parts(&mut mp, "screenshot").await?;
     let mess_option = required(&texts, "messOption")?;
     let user_id = oid_from_hex(&current_user.id).map_err(|_| AppError::Validation("Invalid user id".into()))?;
 
@@ -152,7 +152,7 @@ pub async fn create_accommodation_registration(
     Extension(current_user): Extension<CurrentUser>,
     mut mp: Multipart,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let (texts, file) = read_parts(&mut mp).await?;
+    let (texts, file) = read_parts(&mut mp, "screenshot").await?;
     let visit_days: i64 = required(&texts, "visitDays")?
         .parse()
         .map_err(|_| AppError::Validation("visitDays must be a number".into()))?;

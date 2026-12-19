@@ -31,6 +31,7 @@ pub struct AppDatabase {
     pub check_ins: Collection<Document>, // one document per used event, stay or meal
     pub page_sections: Collection<Document>,
     pub notices: Collection<Document>,
+    pub places: Collection<Document>, // campus buildings shown on the map
 }
 
 impl Clone for AppDatabase {
@@ -59,6 +60,7 @@ impl Clone for AppDatabase {
             check_ins: self.check_ins.clone(),
             page_sections: self.page_sections.clone(),
             notices: self.notices.clone(),
+            places: self.places.clone(),
         }
     }
 }
@@ -95,6 +97,7 @@ impl AppDatabase {
             check_ins: db.collection("check_ins"),
             page_sections: db.collection("page_sections"),
             notices: db.collection("notices"),
+            places: db.collection("places"),
         };
         db.ensure_indexes().await?;
         Ok(db)

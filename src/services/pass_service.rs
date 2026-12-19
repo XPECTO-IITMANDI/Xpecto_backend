@@ -162,6 +162,9 @@ impl PassService {
             "kind": kind,
             "name": item_name(d),
             "status": text("status"),
+            // Lets the campus map find where the event, workshop, pronite or mess is.
+            "targetId": d.get_object_id("target_id").map(|t| t.to_hex()).ok(),
+            "messOption": d.get_str("mess_option").ok(),
             "teamName": text("team_name"),
             "teamMembers": members,
             "visitDays": d.get_i64("visit_days").unwrap_or(0),

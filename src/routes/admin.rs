@@ -9,6 +9,8 @@ use crate::middleware::AppState;
 
 pub fn routes(state: AppState) -> Router {
     Router::new()
+        .route("/admin/places", post(crate::handlers::places::create))
+        .route("/admin/places/{id}", put(crate::handlers::places::update).delete(crate::handlers::places::remove))
         .route("/admin/page-sections", post(crate::handlers::page_sections::create))
         .route("/admin/page-sections/{id}", put(crate::handlers::page_sections::update).delete(crate::handlers::page_sections::remove))
         .route("/admin/merchandise/{slot}", put(crate::handlers::merchandise::save).delete(crate::handlers::merchandise::remove))

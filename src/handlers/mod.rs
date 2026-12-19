@@ -9,3 +9,4 @@ pub mod upload_handler;
 pub mod merchandise;
 
 pub mod page_sections;
+pub mod places;
