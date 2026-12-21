@@ -75,8 +75,16 @@ pub async fn forgot_password(
     Json(payload): Json<ForgotPasswordInput>,
 ) -> Result<Json<serde_json::Value>, crate::errors::AppError> {
     let config = Config::from_env()?;
-    AuthService::new(state.db, config).forgot_password(payload).await?;
-    Ok(Json(json!({"ok": true, "message": "If the account exists, a password reset OTP was sent."})))
+    match AuthService::new(state.db, config)
+        .forgot_password(payload)
+        .await
+    {
+        Ok(()) | Err(crate::errors::AppError::RateLimited(_)) => Ok(Json(json!({
+            "ok": true,
+            "message": "If this address is registered and eligible, a reset code will arrive shortly. Reset emails are limited to five per email in any rolling 30-day period."
+        }))),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn reset_password(

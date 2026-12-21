@@ -1,40 +1,38 @@
 use axum::http::HeaderValue;
 use argon2::{password_hash::rand_core::OsRng, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use jsonwebtoken::{encode, EncodingKey, Header};
-use mongodb::bson::{doc, oid::ObjectId};
+use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
+use mongodb::Collection;
 use rand::Rng;
 use tracing::info;
 
 use crate::config::Config;
-use crate::database::AppDatabase;
+use crate::database::{oid_from_hex, AppDatabase};
 use crate::errors::{AppError, AppResult};
 use crate::models::user::{
     ForgotPasswordInput, LoginInput, ResetPasswordInput, SignupInput, User, UserView,
 };
 use crate::services::mailer_service;
-use crate::services::upload_service::UploadService;
 
 const TOKEN_COOKIE: &str = "xpecto_token";
 pub(crate) const DEFAULT_ADMIN_EMAIL: &str = "b25347@students.iitmandi.ac.in";
-
-/// Cookie attributes. Secure + SameSite=None lets a separately hosted frontend send it over HTTPS;
-/// without HTTPS (LAN testing) browsers reject Secure cookies, so a first-party Lax cookie is used.
-fn cookie_attrs(config: &Config) -> &'static str {
-    if config.cookie_secure { "HttpOnly; Secure; Path=/; SameSite=None" } else { "HttpOnly; Path=/; SameSite=Lax" }
-}
+const RESET_REQUEST_LIMIT: usize = 5;
+const RESET_REQUEST_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Build the Set-Cookie header value for a session token.
 pub fn set_token_cookie(config: &Config, token: &str) -> HeaderValue {
-    format!("{}={}; {}; Max-Age={}", TOKEN_COOKIE, token, cookie_attrs(config), config.jwt_expires)
-        .parse()
-        .unwrap_or_else(|_| HeaderValue::from_static(""))
+    format!(
+        "{}={}; HttpOnly; Secure; Path=/; SameSite=None; Max-Age={}",
+        TOKEN_COOKIE, token, config.jwt_expires
+    )
+    .parse()
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 /// Build the Set-Cookie header value to clear the session token.
 pub fn clear_token_cookie(config: &Config) -> HeaderValue {
-    format!("{}=; {}; Max-Age=0", TOKEN_COOKIE, cookie_attrs(config))
-        .parse()
-        .unwrap_or_else(|_| HeaderValue::from_static(""))
+    let _ = config;
+    HeaderValue::from_static("xpecto_token=; HttpOnly; Secure; Path=/; SameSite=None; Max-Age=0")
 }
 
 pub struct AuthService {
@@ -47,17 +45,19 @@ impl AuthService {
         Self { db, config }
     }
 
-    /// Creates an account. `photo` is the image file that organisers recognise the person by.
-    pub async fn signup(&self, input: SignupInput, photo: &[u8]) -> AppResult<(UserView, String)> {
+    pub async fn signup(&self, input: SignupInput) -> AppResult<(UserView, String)> {
         // Check existing email.
-        let exists = self.db.users.count_documents(doc! { "email": &input.email }, None).await?;
+        let exists = self
+            .db
+            .users
+            .count_documents(doc! { "email": &input.email }, None)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
         if exists > 0 {
             return Err(AppError::Validation("Email already registered.".into()));
         }
 
         let password_hash = hash_password(&input.password)?;
-        let uploads = UploadService::new(&self.config);
-        let photo_url = uploads.save_uploaded_file(photo).await?;
 
         // Public signups are ALWAYS regular users. Admins can ONLY be created through the backend.
         let role = "user";
@@ -68,7 +68,6 @@ impl AuthService {
             "phone": &input.phone,
             "college": &input.college,
             "state": &input.state,
-            "photo_url": &photo_url,
             "password_hash": &password_hash,
             "role": role,
             "email_verified": true,
@@ -81,10 +80,12 @@ impl AuthService {
             "updated_at": now,
         };
 
-        let result = self.db.users.insert_one(doc, None).await.map_err(|e| {
-            uploads.remove_uploaded_file(&photo_url);
-            AppError::Internal(e.to_string())
-        })?;
+        let result = self
+            .db
+            .users
+            .insert_one(doc, None)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
 
         let id = result.inserted_id.as_object_id().unwrap_or_default();
 
@@ -96,7 +97,6 @@ impl AuthService {
             college: input.college,
             state: input.state,
             email_verified: true,
-            photo_url,
             password_hash,
             role: role.to_string(),
             created_at: Some(now),
@@ -108,34 +108,13 @@ impl AuthService {
         Ok((user.view(), token))
     }
 
-    /// Saves the user's photo and deletes the one it replaces. Returns its URL.
-    pub async fn set_photo(&self, user_id: &ObjectId, photo: &[u8]) -> AppResult<String> {
-        let uploads = UploadService::new(&self.config);
-        let photo_url = uploads.save_uploaded_file(photo).await?;
-        // Returns the document as it was before the update, which names the old photo.
-        let before = self.db.users
-            .find_one_and_update(
-                doc! { "_id": user_id },
-                doc! { "$set": { "photo_url": &photo_url, "updated_at": crate::database::now() } },
-                None,
-            )
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))
-            .and_then(|found| found.ok_or_else(|| AppError::NotFound("Account not found.".into())));
-        match before {
-            Ok(user) => {
-                uploads.remove_uploaded_file(user.get_str("photo_url").unwrap_or(""));
-                Ok(photo_url)
-            }
-            Err(e) => {
-                uploads.remove_uploaded_file(&photo_url);
-                Err(e)
-            }
-        }
-    }
-
     pub async fn login(&self, input: LoginInput) -> AppResult<(UserView, String)> {
-        let doc = self.db.users.find_one(doc! { "email": &input.email }, None).await?;
+        let doc = self
+            .db
+            .users
+            .find_one(doc! { "email": &input.email }, None)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
 
         let doc = doc.ok_or_else(|| AppError::Unauthenticated("Wrong email or password.".into()))?;
 
@@ -152,10 +131,19 @@ impl AuthService {
 
         // Also check db.admins to ensure anyone listed as admin gets the admin role.
         if role != "admin" {
-            let admin_count = self.db.admins.count_documents(doc! { "email": &input.email }, None).await.unwrap_or(0);
+            let admin_count = self
+                .db
+                .admins
+                .count_documents(doc! { "email": &input.email }, None)
+                .await
+                .unwrap_or(0);
             if admin_count > 0 {
                 role = "admin".to_string();
-                let _ = self.db.users.update_one(doc! { "_id": id }, doc! { "$set": { "role": "admin" } }, None).await;
+                let _ = self
+                    .db
+                    .users
+                    .update_one(doc! { "_id": id }, doc! { "$set": { "role": "admin" } }, None)
+                    .await;
             }
         }
 
@@ -167,7 +155,6 @@ impl AuthService {
             college: doc.get_str("college").unwrap_or("").to_string(),
             state: doc.get_str("state").unwrap_or("").to_string(),
             email_verified: doc.get_bool("email_verified").unwrap_or(true),
-            photo_url: doc.get_str("photo_url").unwrap_or("").to_string(),
             password_hash: password_hash.to_string(),
             role,
             created_at: doc.get_datetime("created_at").ok().map(|d| *d),
@@ -191,12 +178,18 @@ impl AuthService {
     ) -> AppResult<UserView> {
         let password_hash = hash_password(password)?;
         let now = crate::database::now();
-        let existing = self.db.users.find_one(doc! { "email": email }, None).await?;
+        let existing = self
+            .db
+            .users
+            .find_one(doc! { "email": email }, None)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
 
         let user = match existing {
             Some(doc) => {
                 let id = doc.get_object_id("_id").unwrap_or_default();
-                self.db.users
+                self.db
+                    .users
                     .update_one(
                         doc! { "_id": id },
                         doc! {
@@ -211,7 +204,8 @@ impl AuthService {
                         },
                         None,
                     )
-                    .await?;
+                    .await
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
                 User {
                     id: Some(id),
                     name: name.to_string(),
@@ -220,7 +214,6 @@ impl AuthService {
                     college: college.to_string(),
                     state: "".to_string(),
                     email_verified: true,
-                    photo_url: doc.get_str("photo_url").unwrap_or("").to_string(),
                     password_hash,
                     role: "admin".to_string(),
                     created_at: doc.get_datetime("created_at").ok().map(|d| *d),
@@ -239,7 +232,12 @@ impl AuthService {
                     "created_at": now,
                     "updated_at": now,
                 };
-                let result = self.db.users.insert_one(doc, None).await?;
+                let result = self
+                    .db
+                    .users
+                    .insert_one(doc, None)
+                    .await
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
                 let id = result.inserted_id.as_object_id().unwrap_or_default();
                 User {
                     id: Some(id),
@@ -249,7 +247,6 @@ impl AuthService {
                     college: college.to_string(),
                     state: "".to_string(),
                     email_verified: true,
-                    photo_url: String::new(),
                     password_hash,
                     role: "admin".to_string(),
                     created_at: Some(now),
@@ -259,27 +256,66 @@ impl AuthService {
         };
 
         // Ensure email exists in db.admins collection as well
-        let admin_exists = self.db.admins.count_documents(doc! { "email": email }, None).await?;
+        let admin_exists = self
+            .db
+            .admins
+            .count_documents(doc! { "email": email }, None)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
         if admin_exists == 0 {
-            self.db.admins.insert_one(doc! { "email": email, "created_at": now }, None).await?;
+            self.db
+                .admins
+                .insert_one(doc! { "email": email, "created_at": now }, None)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
         }
 
         info!("Admin provisioned successfully: {} (role=admin)", email);
         Ok(user.view())
     }
 
+    pub fn build_user_view(id: &ObjectId, name: &str, email: &str, phone: &str, college: &str, role: &str) -> UserView {
+        UserView {
+            id: id.to_hex(),
+            name: name.to_string(),
+            email: email.to_string(),
+            phone: phone.to_string(),
+            college: college.to_string(),
+            state: "".to_string(),
+            email_verified: true,
+            role: role.to_string(),
+        }
+    }
+
     pub async fn forgot_password(&self, input: ForgotPasswordInput) -> AppResult<()> {
         let now = crate::database::now();
-        let mut doc = self.db.users.find_one(doc! { "email": &input.email }, None).await?;
+        let mut doc = self.db.users.find_one(doc! { "email": &input.email }, None).await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
         let Some(mut doc) = doc.take() else {
+            tracing::info!("Password reset request suppressed: no matching account");
             return Ok(()); // Do not disclose whether an account exists.
         };
-        resend_guard(&mut doc, "reset", now)?;
+        if let Err(error) = resend_guard(&mut doc, "reset", now) {
+            tracing::info!("Password reset request suppressed by resend cooldown");
+            return Err(error);
+        }
         let otp = generate_otp();
         let otp_hash = hash_password(&otp)?;
+        let user_id = doc
+            .get_object_id("_id")
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let request_id = ObjectId::new();
+        if let Err(error) =
+            claim_reset_request(&self.db.users, user_id.clone(), now, &doc, request_id.clone()).await
+        {
+            if matches!(&error, AppError::RateLimited(_)) {
+                tracing::info!("Password reset request suppressed by rolling 30-day limit");
+            }
+            return Err(error);
+        }
         let expires = mongodb::bson::DateTime::from_millis(now.timestamp_millis() + 10 * 60 * 1000);
-        self.db.users.update_one(
-            doc! { "email": &input.email },
+        if let Err(error) = self.db.users.update_one(
+            doc! { "_id": &user_id },
             doc! { "$set": {
                 "reset_otp_hash": &otp_hash,
                 "reset_otp_expires": expires,
@@ -288,14 +324,32 @@ impl AuthService {
                 "updated_at": now,
             } },
             None,
-        ).await?;
+        ).await {
+            if let Err(rollback_error) =
+                release_reset_request(&self.db.users, &user_id, &request_id).await
+            {
+                tracing::error!(
+                    "Failed to release password reset quota after OTP setup failure: {}",
+                    rollback_error
+                );
+            }
+            return Err(AppError::Internal(error.to_string()));
+        }
         let name = doc.get_str("name").unwrap_or("XPECTO user").to_string();
         if let Err(error) = mailer_service::send_otp_email(&input.email, &name, &otp, "password-reset").await {
             self.db.users.update_one(
-                doc! { "email": &input.email, "reset_otp_hash": &otp_hash },
+                doc! { "_id": &user_id, "reset_otp_hash": &otp_hash },
                 doc! { "$unset": { "reset_last_sent": "", "reset_otp_hash": "", "reset_otp_expires": "", "reset_otp_attempts": "" } },
                 None,
-            ).await?;
+            ).await.map_err(|e| AppError::Internal(e.to_string()))?;
+            if let Err(rollback_error) =
+                release_reset_request(&self.db.users, &user_id, &request_id).await
+            {
+                tracing::error!(
+                    "Failed to release password reset quota after email delivery failure: {}",
+                    rollback_error
+                );
+            }
             tracing::warn!("Password reset delivery failed: {}", error);
             return Err(AppError::Internal("Could not send the reset email. Please try again.".into()));
         }
@@ -307,7 +361,8 @@ impl AuthService {
             return Err(AppError::Validation("Use at least 8 characters.".into()));
         }
         let now = crate::database::now();
-        let doc = self.db.users.find_one(doc! { "email": &input.email }, None).await?
+        let doc = self.db.users.find_one(doc! { "email": &input.email }, None).await
+            .map_err(|e| AppError::Internal(e.to_string()))?
             .ok_or_else(|| AppError::NotFound("Account not found.".into()))?;
         if let Err(error) = verify_otp_guard(&doc, "reset", &input.otp, now) {
             if error.message() == "Invalid OTP." {
@@ -333,7 +388,7 @@ impl AuthService {
                 "reset_otp_expires": "",
             } },
             None,
-        ).await?;
+        ).await.map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(())
     }
 
@@ -357,6 +412,14 @@ impl AuthService {
     pub fn set_token_cookie(&self, token: &str) -> http::header::HeaderValue {
         crate::services::auth_service::set_token_cookie(&self.config, token)
     }
+
+    pub fn clear_token_cookie(&self) -> http::header::HeaderValue {
+        crate::services::auth_service::clear_token_cookie(&self.config)
+    }
+
+    pub fn default_admin_email() -> &'static str {
+        DEFAULT_ADMIN_EMAIL
+    }
 }
 
 fn generate_otp() -> String {
@@ -364,13 +427,122 @@ fn generate_otp() -> String {
 }
 
 fn resend_guard(doc: &mut mongodb::bson::Document, purpose: &str, now: mongodb::bson::DateTime) -> AppResult<()> {
-    let last_key = if purpose == "reset" { "reset_last_sent" } else { "verification_last_sent" };
+    let last_key = if purpose == "reset" {
+        "reset_last_sent"
+    } else {
+        "verification_last_sent"
+    };
     if let Ok(last) = doc.get_datetime(last_key) {
         if now.timestamp_millis() - last.timestamp_millis() < 60 * 1000 {
-            return Err(AppError::TooLarge("Please wait before requesting another OTP.".into()));
+            return Err(AppError::RateLimited(
+                "Please wait before requesting another OTP.".into(),
+            ));
         }
     }
     Ok(())
+}
+
+async fn claim_reset_request(
+    users: &Collection<Document>,
+    user_id: ObjectId,
+    now: mongodb::bson::DateTime,
+    initial_user: &Document,
+    request_id: ObjectId,
+) -> AppResult<()> {
+    let mut current_user = initial_user.clone();
+    for _ in 0..3 {
+        let current_history = current_user
+            .get_array("reset_request_history")
+            .map(|history| history.as_slice())
+            .unwrap_or(&[]);
+        let Some(next_history) =
+            next_reset_request_history(current_history, now, request_id.clone())
+        else {
+            return Err(AppError::RateLimited(
+                "The password reset request limit has been reached for this 30-day period."
+                    .into(),
+            ));
+        };
+
+        let mut filter = doc! { "_id": &user_id };
+        filter.insert(
+            "reset_request_history",
+            current_user
+                .get("reset_request_history")
+                .cloned()
+                .unwrap_or_else(|| Bson::Document(doc! { "$exists": false })),
+        );
+
+        let update = users
+            .update_one(
+                filter,
+                doc! { "$set": { "reset_request_history": Bson::Array(next_history) } },
+                None,
+            )
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if update.matched_count > 0 {
+            return Ok(());
+        }
+
+        let Some(refreshed_user) = users
+            .find_one(doc! { "_id": &user_id }, None)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+        else {
+            return Ok(());
+        };
+        current_user = refreshed_user;
+    }
+
+    Err(AppError::Internal(
+        "Could not reserve a password reset request. Please try again.".into(),
+    ))
+}
+
+async fn release_reset_request(
+    users: &Collection<Document>,
+    user_id: &ObjectId,
+    request_id: &ObjectId,
+) -> AppResult<()> {
+    users
+        .update_one(
+            doc! { "_id": user_id },
+            doc! { "$pull": { "reset_request_history": { "request_id": request_id } } },
+            None,
+        )
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    Ok(())
+}
+
+fn next_reset_request_history(
+    history: &[Bson],
+    now: mongodb::bson::DateTime,
+    request_id: ObjectId,
+) -> Option<Vec<Bson>> {
+    let cutoff = now.timestamp_millis() - RESET_REQUEST_WINDOW_MS;
+    let mut recent: Vec<Bson> = history
+        .iter()
+        .filter(|entry| {
+            entry
+                .as_document()
+                .and_then(|document| document.get_datetime("requested_at").ok())
+                .map(|requested_at| requested_at.timestamp_millis() > cutoff)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+
+    if recent.len() >= RESET_REQUEST_LIMIT {
+        None
+    } else {
+        recent.push(Bson::Document(doc! {
+            "request_id": request_id,
+            "requested_at": now,
+        }));
+        Some(recent)
+    }
 }
 
 fn verify_otp_guard(doc: &mongodb::bson::Document, purpose: &str, otp: &str, now: mongodb::bson::DateTime) -> AppResult<()> {
@@ -408,4 +580,41 @@ fn verify_password(password: &str, hash: &str) -> AppResult<bool> {
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed_hash)
         .is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_reset_request_history, RESET_REQUEST_LIMIT, RESET_REQUEST_WINDOW_MS};
+    use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime};
+
+    #[test]
+    fn rolling_reset_quota_allows_five_requests_then_blocks() {
+        let now = DateTime::from_millis(2_000_000_000_000);
+        let mut history: Vec<Bson> = Vec::new();
+        for _ in 0..RESET_REQUEST_LIMIT {
+            history = next_reset_request_history(&history, now, ObjectId::new()).unwrap();
+        }
+
+        assert_eq!(history.len(), RESET_REQUEST_LIMIT);
+        assert!(next_reset_request_history(&history, now, ObjectId::new()).is_none());
+    }
+
+    #[test]
+    fn rolling_reset_quota_expires_requests_after_thirty_days() {
+        let now_ms = 2_000_000_000_000;
+        let now = DateTime::from_millis(now_ms);
+        let mut history = vec![Bson::Document(doc! {
+            "request_id": ObjectId::new(),
+            "requested_at": DateTime::from_millis(now_ms - RESET_REQUEST_WINDOW_MS),
+        })];
+        for _ in 0..(RESET_REQUEST_LIMIT - 1) {
+            history.push(Bson::Document(doc! {
+                "request_id": ObjectId::new(),
+                "requested_at": DateTime::from_millis(now_ms - 1),
+            }));
+        }
+
+        let next = next_reset_request_history(&history, now, ObjectId::new()).unwrap();
+        assert_eq!(next.len(), RESET_REQUEST_LIMIT);
+    }
 }

@@ -15,6 +15,7 @@ pub enum AppError {
     Conflict(String),
     Internal(String),
     TooLarge(String),
+    RateLimited(String),
 }
 
 impl AppError {
@@ -27,6 +28,7 @@ impl AppError {
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
         }
     }
 
@@ -44,6 +46,7 @@ impl AppError {
             },
             AppError::Internal(_) => "SERVER",
             AppError::TooLarge(_) => "FILE_TOO_LARGE",
+            AppError::RateLimited(_) => "RATE_LIMITED",
         }
     }
 
@@ -56,6 +59,7 @@ impl AppError {
             AppError::Conflict(m) => m.clone(),
             AppError::Internal(m) => m.clone(),
             AppError::TooLarge(m) => m.clone(),
+            AppError::RateLimited(m) => m.clone(),
         }
     }
 }
