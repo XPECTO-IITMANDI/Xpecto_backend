@@ -13,6 +13,8 @@ use axum::{
 };
 use serde_json::json;
 
+use crate::middleware::auth::CurrentUser;
+
 #[derive(Clone)]
 pub struct RateLimiter {
     state: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
@@ -30,17 +32,21 @@ impl RateLimiter {
     }
 
     pub async fn middleware(self, req: Request, next: Next) -> Response {
-        let ip = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or("unknown")
-            .to_string();
+        // Signed-in users are counted by account, because a whole campus can share one address.
+        let client = match req.extensions().get::<CurrentUser>() {
+            Some(user) => format!("user:{}", user.id),
+            None => req
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("unknown")
+                .to_string(),
+        };
         let path = req.uri().path().to_string();
-        let key = format!("{}:{}", ip, path);
+        let key = format!("{}:{}", client, path);
         let now = Instant::now();
 
         let allowed = {
@@ -78,13 +84,15 @@ static RESET_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::ne
 static SIGNUP_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 static PUBLIC_WRITE_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 
+// Sign-in and sign-up are counted per network address, and everyone on the campus Wi-Fi can share one,
+// so these allow for a crowd at the check-in desks.
 pub async fn auth_limiter(req: Request, next: Next) -> Response {
-    let limiter = AUTH_LIMITER.get_or_init(|| RateLimiter::new(10, Duration::from_secs(60)));
+    let limiter = AUTH_LIMITER.get_or_init(|| RateLimiter::new(100, Duration::from_secs(60)));
     limiter.clone().middleware(req, next).await
 }
 
 pub async fn signup_limiter(req: Request, next: Next) -> Response {
-    let limiter = SIGNUP_LIMITER.get_or_init(|| RateLimiter::new(5, Duration::from_secs(60 * 60)));
+    let limiter = SIGNUP_LIMITER.get_or_init(|| RateLimiter::new(500, Duration::from_secs(60 * 60)));
     limiter.clone().middleware(req, next).await
 }
 

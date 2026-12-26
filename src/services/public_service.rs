@@ -1,19 +1,19 @@
 use bson::Document;
 use mongodb::bson::{doc, oid::ObjectId};
-use tracing::info;
+use mongodb::Collection;
+use serde::de::DeserializeOwned;
 
-use crate::database::{AppDatabase, oid_from_hex};
+use crate::database::{find_all_as, oid_from_hex, AppDatabase};
 use crate::errors::{AppError, AppResult};
 use crate::models::{
-    admin::AddAdminInput,
     ambassador::{Ambassador, AmbassadorInput},
     event::{Event, EventInput},
     fest::{FestInfo, FestInfoInput},
     mess::{MessOption, MessOptionInput},
-    payment::PaymentInfo,
-    gallery::Photo,
-    sponsor::Sponsor,
-    team::TeamMember,
+    payment::{PaymentInfo, PaymentInfoInput},
+    gallery::{Photo, PhotoInput},
+    sponsor::{Sponsor, SponsorInput},
+    team::{TeamMember, TeamMemberInput},
     workshop::{Workshop, WorkshopInput},
 };
 
@@ -27,187 +27,68 @@ impl PublicService {
     }
 
     pub async fn get_fest(&self) -> AppResult<FestInfo> {
-        let doc = self
-            .db
-            .fest_info
-            .find_one(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        match doc {
-            Some(d) => bson::from_bson::<FestInfo>(bson::Bson::Document(d))
-                .map_err(|e| AppError::Internal(e.to_string())),
-            None => Err(AppError::NotFound("Fest info not found.".into())),
-        }
+        found(self.db.fest_info.find_one(doc! {}, None).await?, "Fest info not found.")
     }
 
     pub async fn get_events(&self) -> AppResult<Vec<Event>> {
-        let mut cursor = self
-            .db
-            .events
-            .find(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut out: Vec<Event> = Vec::new();
-        while cursor.advance().await.map_err(|e| AppError::Internal(e.to_string()))? {
-            let doc: bson::Document = cursor.deserialize_current().map_err(|e| AppError::Internal(e.to_string()))?;
-            let item: Event = bson::from_bson(bson::Bson::Document(doc))
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            out.push(item);
-        }
-        Ok(out)
+        find_all_as(&self.db.events, doc! {}, None).await
     }
 
     pub async fn get_event(&self, id: &str) -> AppResult<Event> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid event id.".into()))?;
-        let doc = self
-            .db
-            .events
-            .find_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        match doc {
-            Some(d) => bson::from_bson::<Event>(bson::Bson::Document(d))
-                .map_err(|e| AppError::Internal(e.to_string())),
-            None => Err(AppError::NotFound("Event not found.".into())),
-        }
+        let oid = parse_id(id, "Invalid event id.")?;
+        found(self.db.events.find_one(doc! { "_id": oid }, None).await?, "Event not found.")
     }
 
-    pub async fn get_workshops(&self) -> AppResult<Vec<Workshop>> {
-        let mut cursor = self
-            .db
-            .workshops
-            .find(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut out: Vec<Workshop> = Vec::new();
-        while cursor.advance().await.map_err(|e| AppError::Internal(e.to_string()))? {
-            let doc: bson::Document = cursor.deserialize_current().map_err(|e| AppError::Internal(e.to_string()))?;
-            let item: Workshop = bson::from_bson(bson::Bson::Document(doc))
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            out.push(item);
-        }
-        Ok(out)
+    /// Workshops, or pronites: both are sessions with a fee and limited seats.
+    pub async fn get_workshops(&self, kind: &str) -> AppResult<Vec<Workshop>> {
+        find_all_as(self.db.seated_coll(kind), doc! {}, None).await
     }
 
     pub async fn get_team(&self) -> AppResult<Vec<TeamMember>> {
-        let mut cursor = self
-            .db
-            .team_members
-            .find(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut out: Vec<TeamMember> = Vec::new();
-        while cursor.advance().await.map_err(|e| AppError::Internal(e.to_string()))? {
-            let doc: bson::Document = cursor.deserialize_current().map_err(|e| AppError::Internal(e.to_string()))?;
-            let item: TeamMember = bson::from_bson(bson::Bson::Document(doc))
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            out.push(item);
-        }
+        let mut out: Vec<TeamMember> = find_all_as(&self.db.team_members, doc! {}, None).await?;
         out.sort_by(|a, b| a.order.cmp(&b.order));
         Ok(out)
     }
 
     pub async fn get_gallery(&self) -> AppResult<Vec<Photo>> {
-        let mut cursor = self
-            .db
-            .gallery
-            .find(doc! {}, mongodb::options::FindOptions::builder().sort(doc! { "_id": -1 }).build())
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut out: Vec<Photo> = Vec::new();
-        while cursor.advance().await.map_err(|e| AppError::Internal(e.to_string()))? {
-            let doc: bson::Document = cursor.deserialize_current().map_err(|e| AppError::Internal(e.to_string()))?;
-            let item: Photo = bson::from_bson(bson::Bson::Document(doc))
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            out.push(item);
-        }
-        Ok(out)
+        let newest_first = mongodb::options::FindOptions::builder().sort(doc! { "_id": -1 }).build();
+        find_all_as(&self.db.gallery, doc! {}, newest_first).await
     }
 
-    pub async fn create_photo(&self, input: crate::models::gallery::PhotoInput) -> AppResult<()> {
-        self.db.gallery.insert_one(input.document()?, None).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    pub async fn create_photo(&self, input: PhotoInput) -> AppResult<()> {
+        self.db.gallery.insert_one(input.document()?, None).await?;
         Ok(())
     }
 
-    pub async fn update_photo(&self, id: &str, input: crate::models::gallery::PhotoInput) -> AppResult<()> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid photo id.".into()))?;
-        let result = self.db.gallery.update_one(doc! {"_id": oid}, doc! {"$set": input.document()?}, None).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    pub async fn update_photo(&self, id: &str, input: PhotoInput) -> AppResult<()> {
+        let oid = parse_id(id, "Invalid photo id.")?;
+        let result = self.db.gallery.update_one(doc! {"_id": oid}, doc! {"$set": input.document()?}, None).await?;
         if result.matched_count == 0 { return Err(AppError::NotFound("Photo not found.".into())); }
         Ok(())
     }
 
     pub async fn delete_photo(&self, id: &str) -> AppResult<()> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid photo id.".into()))?;
-        let res = self
-            .db
-            .gallery
-            .delete_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        if res.deleted_count == 0 {
-            return Err(AppError::NotFound("Photo not found.".into()));
-        }
-        Ok(())
+        let oid = parse_id(id, "Invalid photo id.")?;
+        delete_one(&self.db.gallery, doc! { "_id": oid }, "Photo not found.").await
     }
 
     pub async fn get_sponsors(&self) -> AppResult<Vec<Sponsor>> {
-        let mut cursor = self
-            .db
-            .sponsors
-            .find(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut out: Vec<Sponsor> = Vec::new();
-        while cursor.advance().await.map_err(|e| AppError::Internal(e.to_string()))? {
-            let doc: bson::Document = cursor.deserialize_current().map_err(|e| AppError::Internal(e.to_string()))?;
-            let item: Sponsor = bson::from_bson(bson::Bson::Document(doc))
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            out.push(item);
-        }
-        Ok(out)
+        find_all_as(&self.db.sponsors, doc! {}, None).await
     }
 
     pub async fn get_mess_options(&self) -> AppResult<Vec<MessOption>> {
-        let mut cursor = self
-            .db
-            .mess_options
-            .find(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut out: Vec<MessOption> = Vec::new();
-        while cursor.advance().await.map_err(|e| AppError::Internal(e.to_string()))? {
-            let doc: bson::Document = cursor.deserialize_current().map_err(|e| AppError::Internal(e.to_string()))?;
-            let item: MessOption = bson::from_bson(bson::Bson::Document(doc))
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            out.push(item);
-        }
-        Ok(out)
+        find_all_as(&self.db.mess_options, doc! {}, None).await
     }
 
     pub async fn get_payment_info(&self) -> AppResult<PaymentInfo> {
-        let doc = self
-            .db
-            .payment_info
-            .find_one(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        match doc {
-            Some(d) => bson::from_bson::<PaymentInfo>(bson::Bson::Document(d))
-                .map_err(|e| AppError::Internal(e.to_string())),
-            None => Err(AppError::NotFound("Payment info not found.".into())),
-        }
+        found(self.db.payment_info.find_one(doc! {}, None).await?, "Payment info not found.")
     }
 
-    // ---- Admin write helpers (shared with admin service) ----
+    // ---- Admin changes ----
 
     pub async fn create_event(&self, input: EventInput) -> AppResult<Event> {
         let slug = input.slug.unwrap_or_else(|| slugify(&input.name));
-        if self
-            .db
-            .events
-            .count_documents(doc! { "slug": &slug }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
+        if self.db.events.count_documents(doc! { "slug": &slug }, None).await?
             > 0
         {
             return Err(AppError::Validation("Event slug already exists.".into()));
@@ -238,8 +119,7 @@ impl PublicService {
             contact: input.contact.unwrap_or(crate::models::event::Contact { name: String::new(), phone: String::new() }),
             created_at: Some(now),
             updated_at: Some(now),
-        })
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        })?;
         rename_fields(
             &mut doc,
             &[
@@ -257,18 +137,13 @@ impl PublicService {
         );
         doc.insert("created_at", now);
         doc.insert("updated_at", now);
-        let result = self
-            .db
-            .events
-            .insert_one(doc, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let result = self.db.events.insert_one(doc, None).await?;
         let id = result.inserted_id.as_object_id().unwrap_or_default();
         self.get_event(&id.to_hex()).await
     }
 
     pub async fn update_event(&self, id: &str, input: EventInput) -> AppResult<Event> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid event id.".into()))?;
+        let oid = parse_id(id, "Invalid event id.")?;
         let now = crate::database::now();
         let mut doc = doc! {};
         if let Some(slug) = &input.slug {
@@ -323,29 +198,18 @@ impl PublicService {
         );
         doc.insert("updated_at", now);
 
-        self.db
-            .events
+        self.db.events
             .update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": { "imageUrl": "", "prizePool": "", "prizeBreakdown": "", "registrationFee": "", "teamSize": "", "registrationOpen": "" } }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .await?;
         self.get_event(id).await
     }
 
     pub async fn delete_event(&self, id: &str) -> AppResult<()> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid event id.".into()))?;
-        let res = self
-            .db
-            .events
-            .delete_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        if res.deleted_count == 0 {
-            return Err(AppError::NotFound("Event not found.".into()));
-        }
-        Ok(())
+        let oid = parse_id(id, "Invalid event id.")?;
+        delete_one(&self.db.events, doc! { "_id": oid }, "Event not found.").await
     }
 
-    pub async fn create_workshop(&self, input: WorkshopInput) -> AppResult<Workshop> {
+    pub async fn create_workshop(&self, kind: &str, input: WorkshopInput) -> AppResult<Workshop> {
         let now = crate::database::now();
         let mut doc = bson::to_document(&Workshop {
             id: None,
@@ -362,8 +226,7 @@ impl PublicService {
             seats_left: input.seats_left.unwrap_or(0),
             created_at: Some(now),
             updated_at: Some(now),
-        })
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        })?;
         rename_fields(
             &mut doc,
             &[
@@ -378,25 +241,13 @@ impl PublicService {
         );
         doc.insert("created_at", now);
         doc.insert("updated_at", now);
-        let result = self
-            .db
-            .workshops
-            .insert_one(doc, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let result = self.db.seated_coll(kind).insert_one(doc, None).await?;
         let id = result.inserted_id.as_object_id().unwrap_or_default();
-        let doc = self
-            .db
-            .workshops
-            .find_one(doc! { "_id": id }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Workshop not found after create.".into()))?;
-        bson::from_bson(bson::Bson::Document(doc)).map_err(|e| AppError::Internal(e.to_string()))
+        found(self.db.seated_coll(kind).find_one(doc! { "_id": id }, None).await?, "Not found after create.")
     }
 
-    pub async fn update_workshop(&self, id: &str, input: WorkshopInput) -> AppResult<Workshop> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid workshop id.".into()))?;
+    pub async fn update_workshop(&self, kind: &str, id: &str, input: WorkshopInput) -> AppResult<Workshop> {
+        let oid = parse_id(id, "Invalid id.")?;
         let now = crate::database::now();
         let mut doc = doc! {};
         doc.insert("title", input.title);
@@ -415,40 +266,25 @@ impl PublicService {
         doc.insert("venue", input.venue);
         doc.insert("fee", input.fee.unwrap_or(0));
         doc.insert("seats_total", input.seats_total.unwrap_or(0));
-        doc.insert("seats_left", input.seats_left.unwrap_or(0));
-        doc.insert("updated_at", now);
-        self.db
-            .workshops
-            .update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": { "imageUrl": "", "seatsLeft": "", "seatsTotal": "" } }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let doc = self
-            .db
-            .workshops
-            .find_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Workshop not found.".into()))?;
-        bson::from_bson(bson::Bson::Document(doc)).map_err(|e| AppError::Internal(e.to_string()))
-    }
-
-    pub async fn delete_workshop(&self, id: &str) -> AppResult<()> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid workshop id.".into()))?;
-        let res = self
-            .db
-            .workshops
-            .delete_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        if res.deleted_count == 0 {
-            return Err(AppError::NotFound("Workshop not found.".into()));
+        // Registrations change this count, so it is left alone unless the admin edits it.
+        let mut unset = doc! { "imageUrl": "", "seatsTotal": "" };
+        if let Some(seats_left) = input.seats_left {
+            doc.insert("seats_left", seats_left);
+            unset.insert("seatsLeft", "");
         }
-        Ok(())
+        doc.insert("updated_at", now);
+        self.db.seated_coll(kind).update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": unset }, None).await?;
+        found(self.db.seated_coll(kind).find_one(doc! { "_id": oid }, None).await?, "Not found.")
     }
 
-    pub async fn create_team_member(&self, input: crate::models::team::TeamMemberInput) -> AppResult<TeamMember> {
+    pub async fn delete_workshop(&self, kind: &str, id: &str) -> AppResult<()> {
+        let oid = parse_id(id, "Invalid id.")?;
+        delete_one(self.db.seated_coll(kind), doc! { "_id": oid }, "Not found.").await
+    }
+
+    pub async fn create_team_member(&self, input: TeamMemberInput) -> AppResult<TeamMember> {
         let now = crate::database::now();
-        let mut doc = bson::to_document(&crate::models::team::TeamMember {
+        let mut doc = bson::to_document(&TeamMember {
             id: None,
             name: input.name,
             role: input.role,
@@ -459,8 +295,7 @@ impl PublicService {
             order: input.order.unwrap_or(9999),
             created_at: Some(now),
             updated_at: Some(now),
-        })
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        })?;
         rename_fields(
             &mut doc,
             &[
@@ -472,25 +307,13 @@ impl PublicService {
         );
         doc.insert("created_at", now);
         doc.insert("updated_at", now);
-        let result = self
-            .db
-            .team_members
-            .insert_one(doc, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let result = self.db.team_members.insert_one(doc, None).await?;
         let id = result.inserted_id.as_object_id().unwrap_or_default();
-        let doc = self
-            .db
-            .team_members
-            .find_one(doc! { "_id": id }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Team member not found after create.".into()))?;
-        bson::from_bson(bson::Bson::Document(doc)).map_err(|e| AppError::Internal(e.to_string()))
+        found(self.db.team_members.find_one(doc! { "_id": id }, None).await?, "Team member not found after create.")
     }
 
-    pub async fn update_team_member(&self, id: &str, input: crate::models::team::TeamMemberInput) -> AppResult<TeamMember> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid team member id.".into()))?;
+    pub async fn update_team_member(&self, id: &str, input: TeamMemberInput) -> AppResult<TeamMember> {
+        let oid = parse_id(id, "Invalid team member id.")?;
         let now = crate::database::now();
         let mut doc = doc! {};
         doc.insert("name", input.name);
@@ -501,38 +324,20 @@ impl PublicService {
         doc.insert("linkedin_url", input.linkedin_url.unwrap_or_default());
         doc.insert("order", input.order.unwrap_or(9999));
         doc.insert("updated_at", now);
-        self.db
-            .team_members
+        self.db.team_members
             .update_one(doc! { "_id": oid }, doc! { "$set": doc, "$unset": { "photoUrl": "", "linkedinUrl": "" } }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let doc = self
-            .db
-            .team_members
-            .find_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Team member not found.".into()))?;
-        bson::from_bson(bson::Bson::Document(doc)).map_err(|e| AppError::Internal(e.to_string()))
+            .await?;
+        found(self.db.team_members.find_one(doc! { "_id": oid }, None).await?, "Team member not found.")
     }
 
     pub async fn delete_team_member(&self, id: &str) -> AppResult<()> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid team member id.".into()))?;
-        let res = self
-            .db
-            .team_members
-            .delete_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        if res.deleted_count == 0 {
-            return Err(AppError::NotFound("Team member not found.".into()));
-        }
-        Ok(())
+        let oid = parse_id(id, "Invalid team member id.")?;
+        delete_one(&self.db.team_members, doc! { "_id": oid }, "Team member not found.").await
     }
 
-    pub async fn create_sponsor(&self, input: crate::models::sponsor::SponsorInput) -> AppResult<Sponsor> {
+    pub async fn create_sponsor(&self, input: SponsorInput) -> AppResult<Sponsor> {
         let now = crate::database::now();
-        let mut doc = bson::to_document(&crate::models::sponsor::Sponsor {
+        let mut doc = bson::to_document(&Sponsor {
             id: None,
             name: input.name,
             tier: input.tier,
@@ -540,33 +345,20 @@ impl PublicService {
             website_url: input.website_url,
             created_at: Some(now),
             updated_at: Some(now),
-        })
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        })?;
         rename_fields(
             &mut doc,
             &[("createdAt", "created_at"), ("updatedAt", "updated_at")],
         );
         doc.insert("created_at", now);
         doc.insert("updated_at", now);
-        let result = self
-            .db
-            .sponsors
-            .insert_one(doc, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let result = self.db.sponsors.insert_one(doc, None).await?;
         let id = result.inserted_id.as_object_id().unwrap_or_default();
-        let doc = self
-            .db
-            .sponsors
-            .find_one(doc! { "_id": id }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Sponsor not found after create.".into()))?;
-        bson::from_bson(bson::Bson::Document(doc)).map_err(|e| AppError::Internal(e.to_string()))
+        found(self.db.sponsors.find_one(doc! { "_id": id }, None).await?, "Sponsor not found after create.")
     }
 
-    pub async fn update_sponsor(&self, id: &str, input: crate::models::sponsor::SponsorInput) -> AppResult<Sponsor> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid sponsor id.".into()))?;
+    pub async fn update_sponsor(&self, id: &str, input: SponsorInput) -> AppResult<Sponsor> {
+        let oid = parse_id(id, "Invalid sponsor id.")?;
         let now = crate::database::now();
         let mut doc = doc! {};
         doc.insert("name", input.name);
@@ -574,8 +366,7 @@ impl PublicService {
         doc.insert("logo_url", input.logo_url.unwrap_or_default());
         doc.insert("website_url", input.website_url);
         doc.insert("updated_at", now);
-        self.db
-            .sponsors
+        self.db.sponsors
             .update_one(
                 doc! { "_id": oid },
                 doc! {
@@ -587,30 +378,13 @@ impl PublicService {
                 },
                 None,
             )
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let doc = self
-            .db
-            .sponsors
-            .find_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Sponsor not found.".into()))?;
-        bson::from_bson(bson::Bson::Document(doc)).map_err(|e| AppError::Internal(e.to_string()))
+            .await?;
+        found(self.db.sponsors.find_one(doc! { "_id": oid }, None).await?, "Sponsor not found.")
     }
 
     pub async fn delete_sponsor(&self, id: &str) -> AppResult<()> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid sponsor id.".into()))?;
-        let res = self
-            .db
-            .sponsors
-            .delete_one(doc! { "_id": oid }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        if res.deleted_count == 0 {
-            return Err(AppError::NotFound("Sponsor not found.".into()));
-        }
-        Ok(())
+        let oid = parse_id(id, "Invalid sponsor id.")?;
+        delete_one(&self.db.sponsors, doc! { "_id": oid }, "Sponsor not found.").await
     }
 
     pub async fn update_fest(&self, input: FestInfoInput) -> AppResult<FestInfo> {
@@ -645,6 +419,11 @@ impl PublicService {
                 return Err(AppError::Validation("Enter a Google Forms responder link (forms.gle or docs.google.com/forms) or clear the field.".into()));
             }
             doc.insert("accommodationFormUrl", link);
+        }
+        for (key, open) in [("accommodationOpen", input.accommodation_open), ("messOpen", input.mess_open), ("pronitesOpen", input.pronites_open)] {
+            if let Some(open) = open {
+                doc.insert(key, open);
+            }
         }
         if let Some(links) = input.instagram_links {
             let links = clean_contact_entries(links);
@@ -688,24 +467,16 @@ impl PublicService {
         }
         let filter = doc! {};
         let options = mongodb::options::UpdateOptions::builder().upsert(true).build();
-        self.db
-            .fest_info
-            .update_one(filter, doc! { "$set": doc }, Some(options))
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        self.db.fest_info.update_one(filter, doc! { "$set": doc }, Some(options)).await?;
         self.get_fest().await
     }
 
     pub async fn delete_fest(&self) -> AppResult<()> {
-        self.db
-            .fest_info
-            .delete_many(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        self.db.fest_info.delete_many(doc! {}, None).await?;
         Ok(())
     }
 
-    pub async fn update_payment_info(&self, input: crate::models::payment::PaymentInfoInput) -> AppResult<PaymentInfo> {
+    pub async fn update_payment_info(&self, input: PaymentInfoInput) -> AppResult<PaymentInfo> {
         let now = crate::database::now();
         let doc = doc! {
             "qr_image_url": input.qr_image_url.unwrap_or_default(),
@@ -715,20 +486,12 @@ impl PublicService {
         };
         let filter = doc! {};
         let options = mongodb::options::UpdateOptions::builder().upsert(true).build();
-        self.db
-            .payment_info
-            .update_one(filter, doc! { "$set": doc }, Some(options))
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        self.db.payment_info.update_one(filter, doc! { "$set": doc }, Some(options)).await?;
         self.get_payment_info().await
     }
 
     pub async fn delete_payment_info(&self) -> AppResult<()> {
-        self.db
-            .payment_info
-            .delete_many(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        self.db.payment_info.delete_many(doc! {}, None).await?;
         Ok(())
     }
 
@@ -744,20 +507,8 @@ impl PublicService {
             "created_at": now,
             "updated_at": now,
         };
-        self.db
-            .mess_options
-            .insert_one(doc, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let created = self
-            .db
-            .mess_options
-            .find_one(doc! { "_id": &id }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Mess option not found after create.".into()))?;
-        bson::from_bson::<MessOption>(bson::Bson::Document(created))
-            .map_err(|e| AppError::Internal(e.to_string()))
+        self.db.mess_options.insert_one(doc, None).await?;
+        found(self.db.mess_options.find_one(doc! { "_id": &id }, None).await?, "Mess option not found after create.")
     }
 
     pub async fn update_mess_option(&self, id: &str, input: MessOptionInput) -> AppResult<MessOption> {
@@ -772,34 +523,17 @@ impl PublicService {
             mess_id_filter(id), doc! { "$set": doc, "$unset": { "imageUrl": "" } },
             mongodb::options::FindOneAndUpdateOptions::builder()
                 .return_document(mongodb::options::ReturnDocument::After).build()
-        ).await.map_err(|e| AppError::Internal(e.to_string()))?;
-        match updated {
-            Some(d) => bson::from_bson::<MessOption>(bson::Bson::Document(d)).map_err(|e| AppError::Internal(e.to_string())),
-            None => Err(AppError::NotFound("Mess option not found.".into())),
-        }
+        ).await?;
+        found(updated, "Mess option not found.")
     }
 
     pub async fn delete_mess_option(&self, id: &str) -> AppResult<()> {
         let filter = mess_id_filter(id);
-        let result = self
-            .db
-            .mess_options
-            .delete_one(filter, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        if result.deleted_count == 0 {
-            return Err(AppError::NotFound("Mess option not found.".into()));
-        }
-        Ok(())
+        delete_one(&self.db.mess_options, filter, "Mess option not found.").await
     }
 
     pub async fn create_ambassador(&self, input: AmbassadorInput) -> AppResult<Ambassador> {
-        let exists = self
-            .db
-            .ambassadors
-            .count_documents(doc! { "email": &input.email }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let exists = self.db.ambassadors.count_documents(doc! { "email": &input.email }, None).await?;
         if exists > 0 {
             return Err(AppError::Conflict(
                 "An application with this email already exists.".into(),
@@ -821,47 +555,19 @@ impl PublicService {
             "created_at": now,
             "updated_at": now,
         };
-        let result = self
-            .db
-            .ambassadors
-            .insert_one(doc, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let result = self.db.ambassadors.insert_one(doc, None).await?;
         let id = result.inserted_id.as_object_id().unwrap_or_default();
-        let doc = self
-            .db
-            .ambassadors
-            .find_one(doc! { "_id": id }, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Ambassador not found after create.".into()))?;
-        bson::from_bson::<Ambassador>(bson::Bson::Document(doc))
-            .map_err(|e| AppError::Internal(e.to_string()))
+        found(self.db.ambassadors.find_one(doc! { "_id": id }, None).await?, "Ambassador not found after create.")
     }
 
     pub async fn list_ambassadors(&self) -> AppResult<Vec<Ambassador>> {
-        let mut cursor = self
-            .db
-            .ambassadors
-            .find(doc! {}, None)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut out: Vec<Ambassador> = Vec::new();
-        while cursor.advance().await.map_err(|e| AppError::Internal(e.to_string()))? {
-            let doc: bson::Document = cursor.deserialize_current().map_err(|e| AppError::Internal(e.to_string()))?;
-            let item: Ambassador = bson::from_bson(bson::Bson::Document(doc))
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            out.push(item);
-        }
-        Ok(out)
+        find_all_as(&self.db.ambassadors, doc! {}, None).await
     }
 
     pub async fn update_ambassador_status(&self, id: &str, status: &str) -> AppResult<Ambassador> {
-        let oid = oid_from_hex(id).map_err(|_| AppError::NotFound("Invalid ambassador id.".into()))?;
+        let oid = parse_id(id, "Invalid ambassador id.")?;
         let now = crate::database::now();
-        let doc = self
-            .db
-            .ambassadors
+        let doc = self.db.ambassadors
             .find_one_and_update(
                 doc! { "_id": oid },
                 doc! { "$set": { "status": status, "updated_at": now } },
@@ -869,13 +575,25 @@ impl PublicService {
                     .return_document(mongodb::options::ReturnDocument::After)
                     .build(),
             )
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        match doc {
-            Some(d) => bson::from_bson::<Ambassador>(bson::Bson::Document(d))
-                .map_err(|e| AppError::Internal(e.to_string())),
-            None => Err(AppError::NotFound("Ambassador not found.".into())),
-        }
+            .await?;
+        found(doc, "Ambassador not found.")
+    }
+}
+
+/// Reads a document into its model, or reports that there was none.
+fn found<T: DeserializeOwned>(doc: Option<Document>, missing: &str) -> AppResult<T> {
+    let doc = doc.ok_or_else(|| AppError::NotFound(missing.into()))?;
+    Ok(bson::from_document(doc)?)
+}
+
+fn parse_id(id: &str, invalid: &str) -> AppResult<ObjectId> {
+    oid_from_hex(id).map_err(|_| AppError::NotFound(invalid.into()))
+}
+
+async fn delete_one(collection: &Collection<Document>, filter: Document, missing: &str) -> AppResult<()> {
+    match collection.delete_one(filter, None).await?.deleted_count {
+        0 => Err(AppError::NotFound(missing.into())),
+        _ => Ok(()),
     }
 }
 

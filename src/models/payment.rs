@@ -1,7 +1,7 @@
-use bson::{oid::ObjectId, DateTime};
+use bson::oid::ObjectId;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{serialize_dt, serialize_oid};
+use crate::models::serialize_oid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

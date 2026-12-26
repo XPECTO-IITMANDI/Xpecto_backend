@@ -1,5 +1,5 @@
 use bson::{oid::ObjectId, DateTime};
-use serde::{de::Error, Deserialize, Serialize};
+use serde::{de::Error, Deserialize};
 
 pub mod admin;
 pub mod ambassador;
@@ -25,13 +25,18 @@ where
     }
 }
 
+/// A DateTime as an ISO-8601 string.
+pub fn iso(dt: DateTime) -> String {
+    dt.try_to_rfc3339_string().unwrap_or_default()
+}
+
 /// Serialize a DateTime as an ISO-8601 string.
 pub fn serialize_dt<S>(dt: &Option<DateTime>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
     match dt {
-        Some(dt) => serializer.serialize_str(&dt.to_rfc3339_string()),
+        Some(dt) => serializer.serialize_str(&iso(*dt)),
         None => serializer.serialize_str(""),
     }
 }
@@ -70,7 +75,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{deserialize_dt, serialize_dt};
+    use super::{deserialize_dt, iso, serialize_dt};
     use bson::{doc, Bson, DateTime};
     use serde::{Deserialize, Serialize};
 
@@ -101,14 +106,14 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(&record).unwrap()["timestamp"],
-            timestamp.to_rfc3339_string()
+            iso(timestamp)
         );
     }
 
     #[test]
     fn timestamps_read_legacy_iso_strings_and_empty_values() {
         let timestamp = DateTime::from_millis(1_700_000_000_000);
-        let legacy = doc! { "timestamp": timestamp.to_rfc3339_string() };
+        let legacy = doc! { "timestamp": iso(timestamp) };
         assert_eq!(
             bson::from_document::<TimestampRecord>(legacy)
                 .unwrap()

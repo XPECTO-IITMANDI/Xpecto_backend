@@ -1,15 +1,13 @@
 use axum::{
     extract::{Request, State},
-    http::header::{COOKIE, SET_COOKIE},
+    http::header::COOKIE,
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-use tracing::warn;
 
 use crate::config::Config;
-use crate::database::AppDatabase;
-use crate::errors::{AppError, AppResult};
+use crate::errors::AppError;
 
 /// Claims embedded in the JWT.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -29,6 +27,7 @@ pub struct CurrentUser {
     pub phone: String,
     pub college: String,
     pub state: String,
+    pub photo_url: String,
     pub role: String,
 }
 
@@ -77,6 +76,7 @@ pub async fn auth_middleware(State(state): State<crate::middleware::AppState>, m
                                 phone: doc.get_str("phone").unwrap_or("").to_string(),
                                 college: doc.get_str("college").unwrap_or("").to_string(),
                                 state: doc.get_str("state").unwrap_or("").to_string(),
+                                photo_url: doc.get_str("photo_url").unwrap_or("").to_string(),
                                 role,
                             })
                         }

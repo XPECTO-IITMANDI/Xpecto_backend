@@ -286,6 +286,7 @@ fn kind_label(kind: &str) -> &'static str {
     match kind {
         "event" => "event registration",
         "workshop" => "workshop registration",
+        "pronite" => "pronite pass",
         "mess" => "mess registration",
         "accommodation" => "accommodation booking",
         _ => "registration",

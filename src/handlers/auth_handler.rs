@@ -1,15 +1,18 @@
 use axum::{
-    extract::{Extension, State},
+    extract::{Extension, Multipart, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
     Json,
 };
 use serde_json::json;
+use validator::Validate;
 
 use crate::config::Config;
-use crate::database::AppDatabase;
+use crate::database::oid_from_hex;
+use crate::errors::AppError;
+use crate::handlers::registration_handler::read_parts;
 use crate::middleware::AppState;
-use crate::middleware::auth::{require_auth, CurrentUser};
+use crate::middleware::auth::CurrentUser;
 use crate::services::auth_service::AuthService;
 use crate::models::user::{
     ForgotPasswordInput, LoginInput, ResetPasswordInput, SignupInput,
@@ -19,13 +22,30 @@ fn json_user(user: &crate::models::user::UserView) -> serde_json::Value {
     json!({ "user": user })
 }
 
+/// A form rather than JSON, because it carries the person's `photo`.
 pub async fn signup(
     State(state): State<AppState>,
-    Json(payload): Json<SignupInput>,
-) -> Result<Response, crate::errors::AppError> {
+    mut form: Multipart,
+) -> Result<Response, AppError> {
+    let (mut texts, photo) = read_parts(&mut form, "photo").await?;
+    let mut text = |key: &str| texts.remove(key).unwrap_or_default();
+    let input = SignupInput {
+        name: text("name"),
+        email: text("email"),
+        password: text("password"),
+        phone: text("phone"),
+        college: text("college"),
+        state: text("state"),
+    };
+    input.validate().map_err(|e| {
+        let message = e.field_errors().values().flat_map(|list| list.iter()).find_map(|x| x.message.clone());
+        AppError::Validation(message.map(|m| m.to_string()).unwrap_or_else(|| "Check your details.".into()))
+    })?;
+    let photo = photo.ok_or_else(no_photo)?;
+
     let config = Config::from_env()?;
     let auth_service = AuthService::new(state.db.clone(), config.clone());
-    let (user, token) = auth_service.signup(payload).await?;
+    let (user, token) = auth_service.signup(input, &photo).await?;
     let mut headers = HeaderMap::new();
     headers.insert(
         axum::http::header::SET_COOKIE,
@@ -34,6 +54,21 @@ pub async fn signup(
     Ok((headers, Json(json_user(&user))).into_response())
 }
 
+fn no_photo() -> AppError {
+    AppError::Validation("Add a photo of yourself.".into())
+}
+
+/// Adds or replaces the signed-in user's photo.
+pub async fn set_photo(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    mut form: Multipart,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let photo = read_parts(&mut form, "photo").await?.1.ok_or_else(no_photo)?;
+    let user_id = oid_from_hex(&user.id)?;
+    let photo_url = AuthService::new(state.db, Config::from_env()?).set_photo(&user_id, &photo).await?;
+    Ok(Json(json!({ "photoUrl": photo_url })))
+}
 
 pub async fn forgot_password(
     State(state): State<AppState>,
@@ -96,31 +131,7 @@ pub async fn me(
         "phone": current_user.phone,
         "college": current_user.college,
         "state": current_user.state,
+        "photoUrl": current_user.photo_url,
         "role": current_user.role,
     } })))
-}
-
-pub async fn my_qrs(
-    State(state): State<AppState>,
-    Extension(current_user): Extension<CurrentUser>,
-) -> Result<Json<serde_json::Value>, crate::errors::AppError> {
-    let user_id = mongodb::bson::oid::ObjectId::parse_str(&current_user.id)
-        .map_err(|e| crate::errors::AppError::Internal(e.to_string()))?;
-    let mut cursor = state.db.user_qrs
-        .find(mongodb::bson::doc! { "user_id": user_id }, None)
-        .await
-        .map_err(|e| crate::errors::AppError::Internal(e.to_string()))?;
-    let mut qrs = Vec::new();
-    use mongodb::bson::doc;
-    use mongodb::bson::Bson;
-    while cursor.advance().await.map_err(|e| crate::errors::AppError::Internal(e.to_string()))? {
-        let d = cursor.deserialize_current().map_err(|e| crate::errors::AppError::Internal(e.to_string()))?;
-        qrs.push(json!({
-            "id": d.get_object_id("_id").ok().map(|v| v.to_hex()).unwrap_or_default(),
-            "kind": d.get_str("kind").unwrap_or("event"),
-            "label": d.get_str("label").unwrap_or(""),
-            "qrUrl": d.get_str("qr_url").unwrap_or(""),
-        }));
-    }
-    Ok(Json(json!({ "qrs": qrs })))
 }

@@ -13,12 +13,10 @@ pub async fn upload_file(
     let config = crate::config::Config::from_env()?;
     let upload_service = crate::services::upload_service::UploadService::new(&config);
 
-    while let Some(field) = mp.next_field().await.map_err(|e| crate::errors::AppError::Internal(e.to_string()))? {
+    while let Some(field) = mp.next_field().await? {
         if field.name() == Some("file") {
-            let content_type = field.content_type().unwrap_or("application/octet-stream").to_string();
-            let file_name = field.file_name().unwrap_or("upload").to_string();
-            let bytes = field.bytes().await.map_err(|e| crate::errors::AppError::Internal(e.to_string()))?.to_vec();
-            let url = upload_service.save_uploaded_file(&bytes, &content_type, &file_name).await?;
+            let bytes = field.bytes().await?.to_vec();
+            let url = upload_service.save_uploaded_file(&bytes).await?;
             return Ok(Json(json!({ "url": url })));
         }
     }
